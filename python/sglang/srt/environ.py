@@ -504,6 +504,10 @@ class Envs:
     # Timing probe: run the swap-in fully but skip the host->device KV bytes,
     # measuring the "IO is free" floor. GARBAGE OUTPUT -- benchmarking only.
     SGLANG_DEBUG_HISPARSE_SKIP_IO = EnvBool(False)
+    # DSv4 HiSparse swap-in copy through TDM gather / scatter (8 misses per
+    # instruction) instead of one miss per wavefront: "auto" = on for gfx1250,
+    # "true" = required (gfx1250 only), "false" = the default copy.
+    SGLANG_HISPARSE_SWAP_IN_TDM = EnvStr("auto")
     # Master switch for all async-asserted invariant probes (NaN, Inf, OOB,
     # page alignment). Off in prod; tests turn it on to fail-fast on
     # numerical / index violations instead of getting silent NaN cascades.

@@ -178,9 +178,10 @@ def _jit_sparse_module(
     top_k_is_blocks: bool = False,
     record_miss_plan: bool = False,
     skip_io: bool = False,
+    use_tdm: bool = False,
 ) -> Module:
-    # record_miss_plan / skip_io are compile-time kernel flags; the
-    # (False, False) production instantiation stays byte-identical.
+    # record_miss_plan / skip_io / use_tdm are compile-time kernel flags; the
+    # (False, False, False) production instantiation stays byte-identical.
     template_args = make_cpp_args(
         block_size,
         num_top_k,
@@ -191,6 +192,7 @@ def _jit_sparse_module(
         top_k_is_blocks,
         record_miss_plan,
         skip_io,
+        use_tdm,
     )
     cache_args = make_cpp_args(
         item_size_bytes,
@@ -203,6 +205,7 @@ def _jit_sparse_module(
         top_k_is_blocks,
         record_miss_plan,
         skip_io,
+        use_tdm,
     )
     return load_jit(
         "sparse_cache",
@@ -297,10 +300,12 @@ def _load_cache_to_device_buffer_mla(
     miss_dst: torch.Tensor | None,
     miss_count: torch.Tensor | None,
     skip_io: bool,
+    use_tdm: bool = False,
 ) -> None:
     assert hot_buffer_size >= num_top_k, (
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
+    assert not use_tdm or is_dsv4_layout, "use_tdm needs the DSv4 layout"
 
     record_miss_plan = miss_src is not None
     module = _jit_sparse_module(
@@ -312,6 +317,7 @@ def _load_cache_to_device_buffer_mla(
         is_dsv4_layout=is_dsv4_layout,
         record_miss_plan=record_miss_plan,
         skip_io=skip_io,
+        use_tdm=use_tdm,
     )
 
     empty = torch.empty(0, device=top_k_tokens.device)
@@ -540,8 +546,13 @@ def load_cache_to_device_buffer_dsv4_mla(
     miss_dst: torch.Tensor | None = None,
     miss_count: torch.Tensor | None = None,
     skip_io: bool = False,
+    use_tdm: bool = False,
 ) -> None:
-    """DSv4 hisparse swap-in: page-padded device + page-padded host C4 layout."""
+    """DSv4 hisparse swap-in: page-padded device + page-padded host C4 layout.
+
+    use_tdm (gfx1250): copy the misses with TDM gather / scatter, 8 per
+    instruction, instead of one per wavefront (see hisparse.cuh).
+    """
     _load_cache_to_device_buffer_mla(
         is_dsv4_layout=True,
         top_k_tokens=top_k_tokens,
@@ -564,4 +575,5 @@ def load_cache_to_device_buffer_dsv4_mla(
         miss_dst=miss_dst,
         miss_count=miss_count,
         skip_io=skip_io,
+        use_tdm=use_tdm,
     )

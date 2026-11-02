@@ -6,6 +6,10 @@
 
 #include <sgl_kernel/deepseek_v4/kvcacheio.cuh>
 
+#if defined(USE_ROCM) && defined(__gfx1250__)
+#include <hip/amd_detail/amd_gfx1250_TDM.h>
+#endif
+
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
@@ -146,6 +150,142 @@ __device__ __forceinline__ void transfer_dsv4_item_warp(
     }
   }
 }
+
+// TDM swap-in copy (UseTdm, gfx1250, DSv4 C4 layout). The default copy moves one miss per wavefront at a time, so
+// a wavefront that only waits on host memory serializes one host round trip per miss. With TDM a wavefront moves
+// kGatherRows misses per instruction (gather host -> LDS, scatter LDS -> device buffer) and keeps up to
+// TdmStaging::kDepth such chunks in flight per warp; see copy_dsv4_misses_tdm.
+constexpr int kGatherRows = 8;
+constexpr int kGatherValueBytes = kGatherRows * static_cast<int>(device::hisparse::kValueBytes);
+// One LDS slot per chunk: kGatherRows values, then kGatherRows scales, rounded up to 128 B.
+constexpr int kGatherSlotBytes =
+    (kGatherValueBytes + kGatherRows * static_cast<int>(device::hisparse::kScaleBytes) + 127) / 128 * 128;
+
+#if defined(__gfx1250__)
+typedef int HsTdmV4 __attribute__((ext_vector_type(4)));
+typedef int HsTdmV8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint64_t hs_uniform64(const void* p) {
+  const uint64_t v = reinterpret_cast<uint64_t>(p);
+  const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v));
+  const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(v >> 32));
+  return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+// TDM gather / scatter, kGatherRows misses per instruction. A page of the C4 layout is kPageBytes = 65 *
+// kValueBytes, so value rows sit on one kValueBytes grid (row = page * 65 + offset) and scale rows on one
+// kScaleBytes grid starting at kScaleOffset (row = page * kPageBytes / kScaleBytes + offset), on the host and on the
+// device alike. Each chunk of kGatherRows misses is two gathers (values, scales) host -> LDS and two scatters
+// LDS -> device buffer. Encoding as in Triton's AMD TDM gather / scatter lowering (TDMUtility.cpp): group0 bit 31
+// enables gather / scatter, bit 30 selects 32-bit row indices; tile_dim1 = number of valid indices; indices 0-3 in
+// group2, 4-7 in group3; the rows are packed back to back in LDS.
+static_assert(device::hisparse::kPageBytes % device::hisparse::kValueBytes == 0, "value rows must share one grid");
+static_assert(device::hisparse::kPageBytes % device::hisparse::kScaleBytes == 0, "scale rows must share one grid");
+static_assert(device::hisparse::kScaleOffset % device::hisparse::kScaleBytes == 0, "scale grid offset");
+
+__device__ __forceinline__ void hs_tdm_rows(
+    bool store, char* lds, uint64_t base, int row_elems, const uint32_t (&idx)[kGatherRows], int n) {
+  gfx1250_TDM_GROUP0 g0;
+  g0.ldsAddr(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds)));
+  g0.globalAddr(base);
+  g0.gatherMode(1, 1);
+  gfx1250_TDM_GROUP1 g1;
+  g1.dataSize(2);
+  g1.tensorDim0(row_elems);
+  g1.tensorDim1(1u << 30);  // rows are addressed by index; any bound above the largest row index
+  g1.tensorDim0Stride(row_elems);
+  g1.tensorDim1Stride(1);
+  g1.tileDim0(row_elems);
+  g1.tileDim1(n);
+  HsTdmV4 g2{static_cast<int>(idx[0]), static_cast<int>(idx[1]), static_cast<int>(idx[2]), static_cast<int>(idx[3])};
+  HsTdmV4 g3{static_cast<int>(idx[4]), static_cast<int>(idx[5]), static_cast<int>(idx[6]), static_cast<int>(idx[7])};
+  HsTdmV8 z8{0, 0, 0, 0, 0, 0, 0, 0};
+  // Both directions use the regular cache policy (0). A non-temporal host gather (1) measured up to 12% slower once
+  // many requests swap in at once (gfx1250, 32 requests: 2.32 vs 2.08 ms per 30 layers).
+  if (store) {
+    __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, g2, g3, z8, 0);
+  } else {
+    __builtin_amdgcn_tensor_load_to_lds(g0.m_bitfield, g1.m_bitfield, g2, g3, z8, 0);
+  }
+}
+
+// Each round a warp takes up to G (TdmStaging::kDepth) chunks of kGatherRows misses (chunk warp_id,
+// warp_id + num_warps, ...), issues all their gathers into its G LDS slots, waits once, then issues all their
+// scatters; the next round first waits for those scatters (they read the same slots). With G = 2 and a few hundred
+// misses per request (the DSv4 decode case) every warp finishes in one round, i.e. one host round trip.
+template <int G>
+__device__ __forceinline__ void copy_dsv4_misses_tdm(
+    int32_t lane_id,
+    int warp_id,
+    int num_warps,
+    int total_misses,
+    const int32_t* s_miss_tokens,
+    const int16_t* s_lru_slots_out,
+    int evict_base,
+    const int64_t* req_host_cache_locs,
+    const int32_t* req_device_buffer_locs,
+    const void* host_cache_k,
+    void* device_buffer_k,
+    char* staging) {
+  using namespace device::hisparse;
+  constexpr uint32_t kValueRowsPerPage = static_cast<uint32_t>(kPageBytes / kValueBytes);
+  constexpr uint32_t kScaleRowsPerPage = static_cast<uint32_t>(kPageBytes / kScaleBytes);
+  constexpr int kValueElems = static_cast<int>(kValueBytes / 4);
+  constexpr int kScaleElems = static_cast<int>(kScaleBytes / 4);
+  char* const mine = staging + static_cast<size_t>(warp_id) * G * kGatherSlotBytes;
+  const uint64_t host_v = hs_uniform64(host_cache_k);
+  const uint64_t host_s = host_v + static_cast<uint64_t>(kScaleOffset);
+  const uint64_t dev_v = hs_uniform64(device_buffer_k);
+  const uint64_t dev_s = dev_v + static_cast<uint64_t>(kScaleOffset);
+  const int num_chunks = (total_misses + kGatherRows - 1) / kGatherRows;
+  for (int round0 = 0; round0 < num_chunks; round0 += num_warps * G) {
+    uint32_t dv[G][kGatherRows], ds[G][kGatherRows];
+    int n[G];
+    // The previous round's scatters read these LDS slots: let them finish first.
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      const int c = (round0 + g * num_warps + warp_id) * kGatherRows;
+      n[g] = c < total_misses ? ((total_misses - c) < kGatherRows ? (total_misses - c) : kGatherRows) : 0;
+      if (n[g] > 0) {
+        // Lane i < n resolves miss c + i to its (page, offset) on both ends.
+        uint32_t hp = 0, ho = 0, dp = 0, dof = 0;
+        if (lane_id < n[g]) {
+          const int64_t src = req_host_cache_locs[s_miss_tokens[c + lane_id]];
+          const int32_t dst = req_device_buffer_locs[s_lru_slots_out[evict_base - (c + lane_id)]];
+          hp = static_cast<uint32_t>(src >> kPageBits);
+          ho = static_cast<uint32_t>(src & (kPageSize - 1));
+          dp = static_cast<uint32_t>(dst >> kPageBits);
+          dof = static_cast<uint32_t>(dst & (kPageSize - 1));
+        }
+        uint32_t hv[kGatherRows], hs[kGatherRows];
+#pragma unroll
+        for (int i = 0; i < kGatherRows; ++i) {
+          const uint32_t p = __builtin_amdgcn_readlane(hp, i), o = __builtin_amdgcn_readlane(ho, i);
+          const uint32_t q = __builtin_amdgcn_readlane(dp, i), r = __builtin_amdgcn_readlane(dof, i);
+          hv[i] = p * kValueRowsPerPage + o;
+          hs[i] = p * kScaleRowsPerPage + o;
+          dv[g][i] = q * kValueRowsPerPage + r;
+          ds[g][i] = q * kScaleRowsPerPage + r;
+        }
+        char* const slot = mine + static_cast<size_t>(g) * kGatherSlotBytes;
+        hs_tdm_rows(false, slot, host_v, kValueElems, hv, n[g]);
+        hs_tdm_rows(false, slot + kGatherValueBytes, host_s, kScaleElems, hs, n[g]);
+      }
+    }
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+      if (n[g] > 0) {
+        char* const slot = mine + static_cast<size_t>(g) * kGatherSlotBytes;
+        hs_tdm_rows(true, slot, dev_v, kValueElems, dv[g], n[g]);
+        hs_tdm_rows(true, slot + kGatherValueBytes, dev_s, kScaleElems, ds[g], n[g]);
+      }
+    }
+  }
+  __builtin_amdgcn_s_wait_tensorcnt(0);
+}
+#endif
 #else
 __device__ __forceinline__ void
 transfer_item_warp(int32_t lane_id, const void* src_addr, void* dst_addr, int64_t item_size_bytes) {
@@ -319,6 +459,22 @@ struct SmemLayout {
   static constexpr size_t BYTES = TOTAL_INT32 * sizeof(int32_t) + TOTAL_INT16 * sizeof(int16_t);
 };
 
+#ifdef USE_ROCM
+// UseTdm: the per-warp TDM staging slots follow the SmemLayout arrays, 128-byte aligned. kDepth (chunks per warp
+// per round, copy_dsv4_misses_tdm<G>) is 2 when the block's LDS (320 KB on gfx1250) holds two slots per wave32
+// warp, else 1; kBytes is the dynamic LDS the launch asks for.
+template <int NUM_TOP_K, int HOT_BUFFER_SIZE, int BLOCK_SIZE>
+struct TdmStaging {
+  static constexpr size_t kOffset = (SmemLayout<NUM_TOP_K, HOT_BUFFER_SIZE>::BYTES + 127) / 128 * 128;
+  static constexpr size_t kWarps = BLOCK_SIZE / 32;
+  static constexpr size_t kMaxLds = 320 * 1024;
+  static constexpr int kDepth = (kOffset + kWarps * 2 * kGatherSlotBytes <= kMaxLds) ? 2 : 1;
+  static constexpr size_t kBytes = kOffset + kWarps * kDepth * kGatherSlotBytes;
+  // A configuration whose staging does not fit (very large top-k / hot buffer) keeps the default copy.
+  static constexpr bool kFits = kBytes <= kMaxLds;
+};
+#endif
+
 template <int SPARSE_BLOCK_SIZE, bool TopKIsBlocks>
 __device__ __forceinline__ int32_t resolve_selected_token(const int32_t* top_k, int32_t token_index) {
   if constexpr (TopKIsBlocks) {
@@ -359,6 +515,7 @@ template <
     bool TopKIsBlocks,
     bool RecordMissPlan,
     bool SkipIO,
+    bool UseTdm,
     typename SeqLensT,
     typename ReqPoolIndicesT>
 __global__ void load_cache_to_device_buffer_kernel(
@@ -716,6 +873,26 @@ __global__ void load_cache_to_device_buffer_kernel(
   }
 
   // each warp copies one miss directly, can be separated into a new kernel if parallelism is a concern
+#if defined(USE_ROCM) && defined(__gfx1250__)
+  // UseTdm: kGatherRows misses per TDM gather / scatter, up to TdmStaging::kDepth chunks in flight per warp.
+  if constexpr (!SkipIO && UseTdm && TdmStaging<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE, BLOCK_SIZE>::kFits) {
+    using Staging = TdmStaging<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE, BLOCK_SIZE>;
+    copy_dsv4_misses_tdm<Staging::kDepth>(
+        lane_id,
+        warp_id,
+        NUM_WARPS,
+        total_misses,
+        s_top_k_tokens,
+        s_lru_slots_out,
+        HOT_BUFFER_SIZE - 1,
+        req_host_cache_locs,
+        req_device_buffer_locs,
+        host_cache_k,
+        device_buffer_k,
+        smem_raw + Staging::kOffset);
+    return;
+  }
+#endif
   if constexpr (!SkipIO) {
     for (int miss_idx = warp_id; miss_idx < total_misses; miss_idx += NUM_WARPS) {
       const int32_t miss_token = s_top_k_tokens[miss_idx];
@@ -739,7 +916,8 @@ template <
     int SPARSE_BLOCK_SIZE,
     bool TopKIsBlocks,
     bool RecordMissPlan,
-    bool SkipIO>
+    bool SkipIO,
+    bool UseTdm = false>
 void load_cache_to_device_buffer(
     tvm::ffi::TensorView top_k,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -785,10 +963,29 @@ void load_cache_to_device_buffer(
   // Generic lambda: int32/int64 kernel variants are compiled for both
   // seq_lens and req_pool_indices; the correct combo is selected at runtime.
   auto launch = [&](auto kernel_fn, const auto* seq_lens_ptr, const auto* req_pool_indices_ptr) {
-    constexpr size_t smem_bytes = SmemLayout<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE>::BYTES;
 #ifndef USE_ROCM
+    static_assert(!UseTdm, "The HiSparse TDM swap-in is ROCm (gfx1250) only.");
+    constexpr size_t smem_bytes = SmemLayout<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE>::BYTES;
     if constexpr (smem_bytes > 48u * 1024u) {
       cudaFuncSetAttribute(kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    }
+#else
+    static_assert(!UseTdm || IsDsv4Layout, "The HiSparse TDM swap-in covers the DSv4 C4 layout only.");
+    // UseTdm adds the per-warp TDM staging slots after the SmemLayout arrays (the caller enables it on gfx1250 only;
+    // on other targets, or when the staging does not fit, the kernel keeps the default copy).
+    using Staging = TdmStaging<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE, BLOCK_SIZE>;
+    constexpr size_t smem_bytes = (UseTdm && Staging::kFits) ? Staging::kBytes
+                                                               : SmemLayout<NUM_TOP_K_TOKENS, HOT_BUFFER_SIZE>::BYTES;
+    if constexpr (smem_bytes > 64u * 1024u) {
+      static bool attr_set = false;
+      if (!attr_set) {
+        if (hipFuncSetAttribute(
+                reinterpret_cast<const void*>(kernel_fn), hipFuncAttributeMaxDynamicSharedMemorySize, smem_bytes) !=
+            hipSuccess) {
+          throw std::runtime_error("load_cache_to_device_buffer: hipFuncSetAttribute(MaxDynamicSharedMemorySize)");
+        }
+        attr_set = true;
+      }
     }
 #endif
     LaunchKernel(bs, BLOCK_SIZE, device, smem_bytes)(
@@ -836,6 +1033,7 @@ void load_cache_to_device_buffer(
             TopKIsBlocks,
             RecordMissPlan,
             SkipIO,
+            UseTdm,
             int64_t,
             int64_t>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
@@ -852,6 +1050,7 @@ void load_cache_to_device_buffer(
             TopKIsBlocks,
             RecordMissPlan,
             SkipIO,
+            UseTdm,
             int64_t,
             int32_t>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
@@ -868,6 +1067,7 @@ void load_cache_to_device_buffer(
             TopKIsBlocks,
             RecordMissPlan,
             SkipIO,
+            UseTdm,
             int32_t,
             int64_t>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),
@@ -884,6 +1084,7 @@ void load_cache_to_device_buffer(
             TopKIsBlocks,
             RecordMissPlan,
             SkipIO,
+            UseTdm,
             int32_t,
             int32_t>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),

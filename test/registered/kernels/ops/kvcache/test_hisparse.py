@@ -7,6 +7,7 @@ from sglang.srt.utils import (
     get_device,
     get_device_module,
     is_cuda,
+    is_gfx1250_supported,
     is_hip,
     is_xpu,
 )
@@ -848,6 +849,110 @@ def test_load_cache_to_device_buffer_rocm_large_lru_writeback() -> None:
         ]
     )
     assert torch.equal(lru_slots.cpu().view(-1), expected_lru)
+
+
+def _dsv4_rows(cache: torch.Tensor, locs: torch.Tensor) -> torch.Tensor:
+    """[n, value + scale] bytes of the C4 tokens at locs (page-padded layout)."""
+    flat = cache.reshape(-1)
+    page = locs // DSV4_PAGE_SIZE * DSV4_PAGE_BYTES
+    offset = locs % DSV4_PAGE_SIZE
+    value_idx = (page + offset * DSV4_VALUE_BYTES)[:, None] + torch.arange(
+        DSV4_VALUE_BYTES, device=locs.device
+    )
+    scale_idx = (page + DSV4_SCALE_OFFSET + offset * DSV4_SCALE_BYTES)[
+        :, None
+    ] + torch.arange(DSV4_SCALE_BYTES, device=locs.device)
+    return torch.cat([flat[value_idx], flat[scale_idx]], dim=1)
+
+
+@pytest.mark.skipif(
+    not (is_hip() and is_gfx1250_supported()),
+    reason="The TDM swap-in copy is gfx1250-only.",
+)
+@pytest.mark.parametrize("block_size", [256, 960])
+def test_dsv4_swap_in_tdm_matches_default_copy(block_size: int) -> None:
+    # Several decode steps of a few long requests with partial top-k reuse, so
+    # each step has hundreds of misses per request: whole and partial chunks of
+    # the TDM gather / scatter, and with block_size 256 several rounds per warp.
+    batch, seq_len, num_top_k, hot = 3, 4096, 512, 1024
+    slots = hot + DSV4_PAGE_SIZE
+    gen = torch.Generator().manual_seed(7)
+    host_pages = batch * seq_len // DSV4_PAGE_SIZE + 1
+    host_cache = torch.randint(
+        0, 256, (host_pages, DSV4_PAGE_BYTES), dtype=torch.uint8, generator=gen
+    ).pin_memory()
+    host_cache_locs = (
+        torch.randperm(host_pages * DSV4_PAGE_SIZE, generator=gen)[: batch * seq_len]
+        .view(batch, seq_len)
+        .to(DEVICE)
+    )
+    device_buffer_locs = torch.arange(batch * slots, dtype=torch.int32).view(
+        batch, slots
+    )
+    device_buffer_locs = device_buffer_locs.to(DEVICE)
+    device_pages = batch * slots // DSV4_PAGE_SIZE + 1
+
+    def state():
+        return dict(
+            device_buffer=torch.zeros(
+                (device_pages, DSV4_PAGE_BYTES), dtype=torch.uint8, device=DEVICE
+            ),
+            device_buffer_tokens=torch.full(
+                (batch, slots), -1, dtype=torch.int32, device=DEVICE
+            ),
+            lru_slots=torch.arange(hot, dtype=torch.int16, device=DEVICE)
+            .repeat(batch, 1)
+            .contiguous(),
+            top_k_device_locs=torch.full(
+                (batch, num_top_k), -1, dtype=torch.int32, device=DEVICE
+            ),
+        )
+
+    ref, tdm = state(), state()
+    prev = None
+    for _ in range(3):
+        rows = []
+        for r in range(batch):
+            keep = (
+                prev[r][torch.randperm(num_top_k, generator=gen)[: num_top_k // 2]]
+                if prev is not None
+                else torch.empty(0, dtype=torch.int32)
+            )
+            pool = torch.randperm(seq_len - 1, generator=gen).to(torch.int32)
+            fresh = pool[~torch.isin(pool, keep)][: num_top_k - keep.numel()]
+            rows.append(torch.cat([keep, fresh]))
+        prev = torch.stack(rows)
+        top_k_tokens = prev.to(DEVICE)
+        for st, use_tdm in ((ref, False), (tdm, True)):
+            load_cache_to_device_buffer_dsv4_mla(
+                top_k_tokens=top_k_tokens,
+                host_cache_locs=host_cache_locs,
+                device_buffer_locs=device_buffer_locs,
+                host_cache=host_cache,
+                req_pool_indices=torch.arange(batch, dtype=torch.int64, device=DEVICE),
+                seq_lens=torch.full(
+                    (batch,), seq_len, dtype=torch.int64, device=DEVICE
+                ),
+                item_size_bytes=DSV4_ITEM_BYTES,
+                num_top_k=num_top_k,
+                hot_buffer_size=hot,
+                page_size=1,
+                block_size=block_size,
+                num_real_reqs=torch.tensor([batch], dtype=torch.int32, device=DEVICE),
+                use_tdm=use_tdm,
+                **st,
+            )
+        get_device_module().synchronize()
+        for key in ref:
+            assert torch.equal(tdm[key], ref[key]), key
+        # Every selected token reads back its own host bytes.
+        selected = top_k_tokens.long()
+        host_locs = torch.gather(host_cache_locs, 1, selected).view(-1).cpu()
+        device_locs = tdm["top_k_device_locs"].view(-1).long()
+        assert torch.equal(
+            _dsv4_rows(tdm["device_buffer"], device_locs).cpu(),
+            _dsv4_rows(host_cache, host_locs),
+        )
 
 
 if __name__ == "__main__":

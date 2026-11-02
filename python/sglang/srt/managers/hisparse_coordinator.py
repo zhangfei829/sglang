@@ -5,7 +5,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 
-from sglang.srt.utils import get_device_module, is_hip, is_xpu
+from sglang.srt.utils import get_device_module, is_gfx1250_supported, is_hip, is_xpu
 
 if is_xpu():
     from sgl_kernel import (
@@ -170,6 +170,7 @@ class HiSparseCoordinator:
             self.token_to_kv_pool_allocator, DeepSeekV4HiSparseTokenToKVPoolAllocator
         )
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
+        self.use_tdm_swap_in = self._resolve_tdm_swap_in()
         if self.is_dsv4_hisparse:
             self.mem_pool_device = self.token_to_kv_pool_allocator.hisparse_kvcache
             page_size = self.mem_pool_device.page_size
@@ -313,6 +314,25 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+
+    def _resolve_tdm_swap_in(self) -> bool:
+        """SGLANG_HISPARSE_SWAP_IN_TDM: copy the DSv4 swap-in misses with TDM
+        gather / scatter (gfx1250). "auto" enables it where supported."""
+        mode = (envs.SGLANG_HISPARSE_SWAP_IN_TDM.get() or "auto").strip().lower()
+        if mode not in ("auto", "true", "false"):
+            raise ValueError(
+                "SGLANG_HISPARSE_SWAP_IN_TDM must be auto, true or false; "
+                f"got {mode!r}."
+            )
+        supported = self.is_dsv4_hisparse and _is_hip and is_gfx1250_supported()
+        if mode == "true" and not supported:
+            raise ValueError(
+                "SGLANG_HISPARSE_SWAP_IN_TDM=true needs DSv4 HiSparse on gfx1250."
+            )
+        use_tdm = mode == "true" or (mode == "auto" and supported)
+        if use_tdm:
+            logger.info("HiSparse: DSv4 swap-in copies through TDM gather / scatter.")
+        return use_tdm
 
     def _init_shared_index_prefetch(
         self,
@@ -1023,6 +1043,8 @@ class HiSparseCoordinator:
             else {}
         )
         skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
+        if self.use_tdm_swap_in:
+            skip_io_kwargs["use_tdm"] = True
         swap_in_fn(
             top_k_tokens=top_k_result,
             device_buffer_tokens=self.req_device_buffer_tokens[layer_id],
