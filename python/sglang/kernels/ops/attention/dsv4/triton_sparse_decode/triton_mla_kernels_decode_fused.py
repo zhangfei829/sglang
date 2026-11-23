@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import is_gfx942_supported
+from sglang.srt.utils.device import is_gfx1250_supported, is_gfx942_supported
 
 # gfx942/MI300/MI325 stores e4m3fnuz (bias 8);
 # gfx950/MI350 and CUDA store OCP e4m3fn (bias 7).
@@ -60,6 +60,15 @@ SMALL_BATCH_TOKEN_THRESHOLD = 8
 # Topk threshold for split-K value selection within the split-K path
 SPLITK_HIGH_TOPK_THRESHOLD = 512
 
+# gfx1250 decode at h_q <= 16 and total_topk < 1024 is latency bound in the non-split
+# kernel: its time is flat from 4 to 128 tokens. Measured on DeepSeek-V4.1-Flash TP4
+# (h_q 16, top-k 512 + 128): 60 -> 28 us per call at 24 tokens, 62 -> 50 us at 128.
+# At h_q 64 (DP attention) split-K 4 is slower from 64 tokens on, so the rule stops at 16.
+GFX1250_LOW_TOPK_SPLIT_K = 4
+GFX1250_LOW_TOPK_SPLITK_MAX_HQ = 16  # largest head count measured faster
+GFX1250_LOW_TOPK_SPLITK_MAX_TOKENS = 128  # largest batch measured
+_IS_GFX1250 = is_gfx1250_supported()
+
 # ============================================================================
 # Shared split-K decision logic for dual-scope kernels
 # ============================================================================
@@ -97,6 +106,13 @@ def _decide_splitk_dual_scope(total_tokens: int, h_q: int, total_topk: int) -> i
         or use_splitk_for_large_topk
         or use_splitk_for_large_hq
     ):
+        if (
+            _IS_GFX1250
+            and h_q <= GFX1250_LOW_TOPK_SPLITK_MAX_HQ
+            and total_topk < 1024
+            and total_tokens <= GFX1250_LOW_TOPK_SPLITK_MAX_TOKENS
+        ):
+            return GFX1250_LOW_TOPK_SPLIT_K
         return 0  # No split-K
 
     # Select split_k value based on workload characteristics.
