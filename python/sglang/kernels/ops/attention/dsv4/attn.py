@@ -94,13 +94,15 @@ def fused_store_cache(
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
     """
     layout = KVLayout.parse(layout)
-    if is_hip_runtime() and layout is KVLayout.V4:
+    if is_hip_runtime() and layout.encoding is KVLayout.V4:
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"
         from sglang.kernels.ops.kvcache.triton_store_cache import (
             triton_fused_store_cache,
         )
 
-        triton_fused_store_cache(input, cache, indices, page_size=page_size, type=type)
+        triton_fused_store_cache(
+            input, cache, indices, page_size=page_size, type=type, layout=layout
+        )
     else:
         assert not is_hip_runtime() or is_gfx95_supported(), (
             "V4.1 KV stores on HIP require gfx950"

@@ -5,6 +5,8 @@ Block-split layouts store a page as ``page_size`` data rows followed by
 multiple of its TMA row stride, which :meth:`KVLayout.page_bytes` pads to. The
 ``_NEW`` layouts (FlashMLA's 2026.09.30 kernels) interleave them instead: each
 token is its data immediately followed by its scales, with no page padding.
+``V4_ALIGNED`` is the V4 token in AITER's 640-byte record: scales inside the row,
+every token 128-byte aligned, which the gfx1250 decode kernel's TDM loads need.
 Mirrors ``sgl_kernel/deepseek_v4/kv_layout.cuh``.
 """
 
@@ -27,14 +29,17 @@ class KVLayout(str, enum.Enum):
     # V41 / V41_FP4 encodings, each token's scales right after its data.
     V41_NEW = "v41_new"
     V41_FP4_NEW = "v41_fp4_new"
+    # The V4 token as one 640 B record: [0, 448) fp8 nope, [448, 462) the 7 ue8m0 scales
+    # each written twice, [512, 640) bf16 rope. Must match aiter's _V4_REC_ALIGNED reader.
+    V4_ALIGNED = "v4_aligned"
 
     @functools.cached_property
     def is_interleaved(self) -> bool:
-        return self in (KVLayout.V41_NEW, KVLayout.V41_FP4_NEW)
+        return self in (KVLayout.V41_NEW, KVLayout.V41_FP4_NEW, KVLayout.V4_ALIGNED)
 
     @functools.cached_property
     def encoding(self) -> KVLayout:
-        """The block-split layout storing a token with the same bytes."""
+        """The block-split layout storing a token with the same values."""
         return _INTERLEAVED_ENCODING.get(self, self)
 
     def with_interleaved(self, interleaved: bool) -> KVLayout:
@@ -50,6 +55,7 @@ class KVLayout(str, enum.Enum):
     def data_bytes(self) -> int:
         return {
             KVLayout.V4: 576,
+            KVLayout.V4_ALIGNED: 576,
             KVLayout.V41: 512,
             KVLayout.V41_NEW: 512,
             KVLayout.V41_FP4: 256,
@@ -61,6 +67,7 @@ class KVLayout(str, enum.Enum):
     def scale_bytes(self) -> int:
         return {
             KVLayout.V4: 8,
+            KVLayout.V4_ALIGNED: 14,
             KVLayout.V41: 16,
             KVLayout.V41_NEW: 16,
             KVLayout.V41_FP4: 32,
@@ -73,6 +80,7 @@ class KVLayout(str, enum.Enum):
         """Values sharing one scale."""
         return {
             KVLayout.V4: 64,
+            KVLayout.V4_ALIGNED: 64,
             KVLayout.V41: 32,
             KVLayout.V41_NEW: 32,
             KVLayout.V41_FP4: 16,
@@ -82,6 +90,8 @@ class KVLayout(str, enum.Enum):
 
     @functools.cached_property
     def bytes_per_token(self) -> int:
+        if self is KVLayout.V4_ALIGNED:
+            return 640  # 576 data + 14 scales, padded to 5 * 128
         return self.data_bytes + self.scale_bytes
 
     @functools.cached_property
@@ -89,6 +99,7 @@ class KVLayout(str, enum.Enum):
         """Unit the page stride is padded to: the reader's TMA row stride."""
         return {
             KVLayout.V4: 576,
+            KVLayout.V4_ALIGNED: 640,
             KVLayout.V41: 512,
             KVLayout.V41_NEW: 528,
             KVLayout.V41_FP4: 256,
@@ -107,6 +118,8 @@ class KVLayout(str, enum.Enum):
     def row_addressing(self, page_size: int) -> tuple[int, int, int]:
         """(data row stride, scale base, scale row stride) inside a page: slot
         ``i``'s data is at ``i * data_stride``, its scales at ``scale_base + i * scale_stride``."""
+        if self is KVLayout.V4_ALIGNED:
+            return 640, 448, 640
         if self.is_interleaved:
             return self.bytes_per_token, self.data_bytes, self.bytes_per_token
         return self.data_bytes, page_size * self.data_bytes, self.scale_bytes
@@ -127,6 +140,7 @@ class KVLayout(str, enum.Enum):
 _INTERLEAVED_ENCODING = {
     KVLayout.V41_NEW: KVLayout.V41,
     KVLayout.V41_FP4_NEW: KVLayout.V41_FP4,
+    KVLayout.V4_ALIGNED: KVLayout.V4,
 }
 
 

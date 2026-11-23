@@ -30,6 +30,10 @@
 // bytes interleaved: each token is its data immediately followed by its scales,
 // 528 / 288 B apart, with no page padding.
 //
+// V4_ALIGNED is the V4 token as one 640 B record, 128 B aligned for the gfx1250 TDM reader
+// (aiter's _V4_REC_ALIGNED): [0, 448) e4m3, [448, 462) the 7 ue8m0 scales each written twice,
+// [462, 512) pad, [512, 640) bf16 RoPE.
+//
 // The block-split reader requires the rows of a page to be contiguous and the
 // page stride to be a multiple of kPageAlign (its TMA row stride), which is what
 // kv_page_bytes pads to. The pure-torch reference of the V41 quantizers is
@@ -39,12 +43,22 @@ namespace sglang {
 
 namespace deepseek_v4 {
 
-enum class KVLayout : int32_t { V4 = 0, V41 = 1, V41_FP4 = 2, UNIFORM_FP8 = 3, V41_NEW = 4, V41_FP4_NEW = 5 };
+enum class KVLayout : int32_t {
+  V4 = 0,
+  V41 = 1,
+  V41_FP4 = 2,
+  UNIFORM_FP8 = 3,
+  V41_NEW = 4,
+  V41_FP4_NEW = 5,
+  V4_ALIGNED = 6
+};
 
-/// The token encoding of a layout: V41_NEW / V41_FP4_NEW store the V41 / V41_FP4 bytes.
+/// The token encoding of a layout: V41_NEW / V41_FP4_NEW store the V41 / V41_FP4 bytes,
+/// V4_ALIGNED the V4 values.
 constexpr KVLayout kv_encoding(KVLayout layout) {
   if (layout == KVLayout::V41_NEW) return KVLayout::V41;
   if (layout == KVLayout::V41_FP4_NEW) return KVLayout::V41_FP4;
+  if (layout == KVLayout::V4_ALIGNED) return KVLayout::V4;
   return layout;
 }
 
@@ -59,6 +73,16 @@ struct KVLayoutTraits<KVLayout::V4> {
   static constexpr int64_t kPageAlign = 576;
   static constexpr bool kInterleaved = false;
   static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
+};
+
+template <>
+struct KVLayoutTraits<KVLayout::V4_ALIGNED> {
+  static constexpr int64_t kDataBytes = 576;
+  static constexpr int64_t kScaleBytes = 14;
+  static constexpr int64_t kTileSize = 64;
+  static constexpr int64_t kPageAlign = 640;
+  static constexpr bool kInterleaved = true;
+  static constexpr int64_t kBytesPerToken = 640;
 };
 
 template <>
@@ -118,7 +142,13 @@ struct PagedKV {
   static constexpr int64_t kPageSize = int64_t{1} << kPageBits;
   static constexpr int64_t kPageBytes = kv_page_bytes<kLayout>(kPageSize);
   static constexpr int64_t kDataStride = Traits::kInterleaved ? Traits::kBytesPerToken : Traits::kDataBytes;
-  static constexpr int64_t kScaleBase = Traits::kInterleaved ? Traits::kDataBytes : Traits::kDataBytes << kPageBits;
+  static constexpr bool kAligned = kLayout == KVLayout::V4_ALIGNED;
+  static constexpr int64_t kScaleBase =
+      kAligned ? 448 : Traits::kInterleaved ? Traits::kDataBytes : Traits::kDataBytes << kPageBits;
+  /// V4 encodings only: byte offset of the bf16 RoPE dims in a data row, and how many
+  /// times each tile scale is written (the aligned reader takes one scale per 32 values).
+  static constexpr int64_t kV4RopeOffset = kAligned ? 512 : 448;
+  static constexpr int64_t kV4ScaleRepeat = kAligned ? 2 : 1;
   static constexpr int64_t kScaleStride = Traits::kInterleaved ? Traits::kBytesPerToken : Traits::kScaleBytes;
 
   template <typename LocT>

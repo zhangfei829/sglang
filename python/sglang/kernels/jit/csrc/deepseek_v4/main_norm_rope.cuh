@@ -392,7 +392,7 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
 
   const auto row = Paged::row(params.kvcache, out_loc);
 
-  if constexpr (kLayout != deepseek_v4::KVLayout::V4) {
+  if constexpr (deepseek_v4::kv_encoding(kLayout) != deepseek_v4::KVLayout::V4) {
     // V4.1 layouts: every dim is quantized, one scale per 32 (fp8) or 16 (fp4) values. The
     // reference rotates in bf16, so round the normed values, rotate, round again, then quantize.
     using Packed = packed_t<DType>;
@@ -423,7 +423,7 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     data[0] = x_real * freq_real - x_imag * freq_imag;
     data[1] = x_real * freq_imag + x_imag * freq_real;
     const auto result = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
-    const auto rope_ptr = value_ptr + 448;
+    const auto rope_ptr = value_ptr + Paged::kV4RopeOffset;
     reinterpret_cast<bf16x2_t*>(rope_ptr)[lane_id] = result;
   } else {
     const auto x = data[0];
@@ -435,7 +435,12 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     const auto result = pack_fp8(x * inv_scale, y * inv_scale);
     const auto scale_ptr = row.scale;
     reinterpret_cast<fp8x2_e4m3_t*>(value_ptr)[tx] = result;
-    if (lane_id == 0) static_cast<uint8_t*>(scale_ptr)[warp_id] = scale_ue8m0;
+    if (lane_id == 0) {
+#pragma unroll
+      for (int64_t r = 0; r < Paged::kV4ScaleRepeat; ++r) {
+        static_cast<uint8_t*>(scale_ptr)[warp_id * Paged::kV4ScaleRepeat + r] = scale_ue8m0;
+      }
+    }
   }
 }
 
@@ -469,7 +474,7 @@ __global__ __launch_bounds__(kFusedKV41WarpsPerCTA* device::kWarpThreads) void f
   constexpr uint32_t kPerLane = kHeadDim / kWarpThreads;
   constexpr uint32_t kPairs = kPerLane / 2;
   constexpr uint32_t kRopeLane = (kHeadDim - kRopeDim) / kPerLane;
-  static_assert(kLayout != deepseek_v4::KVLayout::V4);
+  static_assert(deepseek_v4::kv_encoding(kLayout) != deepseek_v4::KVLayout::V4);
   static_assert(kHeadDim == 512 && kRopeDim == 64 && kFusedKBlockSize == kWarpThreads * kPairs);
   using Paged = deepseek_v4::PagedKV<kLayout, kPageBits>;
   using Packed = packed_t<DType>;
@@ -682,7 +687,7 @@ struct FusedKNormRopeFlashMLAKernel {
       params.q_stride_head = q->stride(1);
       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
     }
-    if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
+    if constexpr (deepseek_v4::kv_encoding(kLayout) != deepseek_v4::KVLayout::V4 && !kRopeQ) {
       if (batch_size >= kFusedKV41MinTokens) {
         const auto k = pos_dtype.is_type<int32_t>() ? kernel_v41<int32_t> : kernel_v41<int64_t>;
         LaunchKernel(

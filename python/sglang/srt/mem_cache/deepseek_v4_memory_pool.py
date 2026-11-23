@@ -202,9 +202,9 @@ def resolve_compressed_kv_layout(
         ), f"unknown compressed KV layout {option!r}"
         if option == "auto":
             option = None
-    if kv_layout is KVLayout.V4:
+    if kv_layout.encoding is KVLayout.V4:
         assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
-        return KVLayout.V4
+        return kv_layout
     assert kv_layout.encoding is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
     use_fp4 = option == "fp4" or (option is None and compress_ratio in (1, 2))
     encoding = KVLayout.V41_FP4 if use_fp4 else KVLayout.V41
@@ -229,6 +229,13 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
+        # The gfx1250 AITER decode kernel loads KV rows by TDM and reads no other record.
+        if is_gfx1250_supported() and resolve_hip_flashmla_backend() == "aiter_sparse":
+            assert mode == "auto", (
+                "aiter_sparse on gfx1250 reads the v4_aligned layout only; "
+                f"unset SGLANG_DSV4_KV_LAYOUT={mode}"
+            )
+            return KVLayout.V4_ALIGNED, None
         supported = (
             is_gfx95_supported() and resolve_hip_flashmla_backend() == "aiter_sparse"
         )
@@ -1073,6 +1080,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.kv_layout = KVLayout.parse(kv_layout)
         assert self.kv_layout in (
             KVLayout.V4,
+            KVLayout.V4_ALIGNED,
             KVLayout.V41,
             KVLayout.V41_NEW,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"

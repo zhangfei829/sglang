@@ -1279,7 +1279,8 @@ class Envs:
     # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
-    # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
+    # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton.
+    # aiter_sparse on gfx1250 also switches the KV cache to the v4_aligned layout.
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)

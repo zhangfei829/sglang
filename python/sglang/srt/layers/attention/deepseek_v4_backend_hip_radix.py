@@ -3446,9 +3446,9 @@ class DeepseekV4HipRadixBackend(
                     inv_rope=inv_rope,
                 )
             # the V4.1 compact kernels read topk_length themselves
-            if (
-                backend == "aiter_sparse"
-                and swa_k_cache.shape[-1] == KVLayout.V4.bytes_per_token
+            if backend == "aiter_sparse" and swa_k_cache.shape[-1] in (
+                KVLayout.V4.bytes_per_token,
+                KVLayout.V4_ALIGNED.bytes_per_token,
             ):
                 swa_page_indices, extra_indices = _fold_lengths_for_aiter_sparse(
                     core_attn_metadata,
