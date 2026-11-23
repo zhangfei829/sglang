@@ -224,18 +224,23 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
             "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
         )
         return KVLayout.V4, None
+    # The gfx1250 AITER decode kernel loads KV rows by TDM and reads no other record,
+    # so the backend picks the layout; "v4" is the env default and means "not set".
+    if (
+        _is_hip
+        and is_gfx1250_supported()
+        and resolve_hip_flashmla_backend() == "aiter_sparse"
+    ):
+        assert mode in ("auto", "v4") and option in ("auto", "fp8"), (
+            "aiter_sparse on gfx1250 reads the v4_aligned layout only; unset "
+            f"SGLANG_DSV4_KV_LAYOUT={mode} / SGLANG_DSV4_COMPRESSED_KV_LAYOUT={option}"
+        )
+        return KVLayout.V4_ALIGNED, None
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
-        # The gfx1250 AITER decode kernel loads KV rows by TDM and reads no other record.
-        if is_gfx1250_supported() and resolve_hip_flashmla_backend() == "aiter_sparse":
-            assert mode == "auto", (
-                "aiter_sparse on gfx1250 reads the v4_aligned layout only; "
-                f"unset SGLANG_DSV4_KV_LAYOUT={mode}"
-            )
-            return KVLayout.V4_ALIGNED, None
         supported = (
             is_gfx95_supported() and resolve_hip_flashmla_backend() == "aiter_sparse"
         )
