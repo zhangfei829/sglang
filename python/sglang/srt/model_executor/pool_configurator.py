@@ -1344,6 +1344,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         else:
             # One FlashMLA-layout latent slot, in bytes.
             self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
+            from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                select_dsv4_kv_layout,
+            )
+
+            if select_dsv4_kv_layout()[0] is KVLayout.V4_ALIGNED:
+                self.kv_bytes = KVLayout.V4_ALIGNED.bytes_per_token
         # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
         # keeps the FP8 estimate.
         self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(

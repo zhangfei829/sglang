@@ -5,7 +5,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _HIP_BACKENDS = ("tilelang", "triton", "aiter_sparse")
 
@@ -62,9 +62,24 @@ def aiter_sparse_decode_fwd(
     extra_topk_length: Optional[torch.Tensor] = None,
     **_,
 ):
-    """aiter's gfx950 gluon sparse decode kernel (pa_decode_sparse) behind the
+    """aiter's gluon sparse decode kernel (pa_decode_sparse) behind the
     flash_mla_with_kvcache shapes. Only -1 entries are skipped, so callers fold
     topk_length into the index lists; inv_rope folds the model's inverse RoPE into the output."""
+    if k_cache.shape[-1] == KVLayout.V4_ALIGNED.bytes_per_token:
+        assert inv_rope is None, "the gfx1250 aiter decode kernel has no output epilogue"
+        return _aiter_sparse_decode_fwd_aligned(
+            q,
+            k_cache,
+            indices,
+            attn_sink,
+            softmax_scale,
+            extra_k_cache=extra_k_cache,
+            extra_indices_in_kvcache=extra_indices_in_kvcache,
+        )
+    assert not is_gfx1250_supported(), (
+        "aiter_sparse on gfx1250 reads the v4_aligned KV layout, got "
+        f"{k_cache.shape[-1]} B rows"
+    )
     if k_cache.shape[-1] in (
         KVLayout.V41.bytes_per_token,
         KVLayout.V41_FP4.bytes_per_token,
@@ -147,6 +162,58 @@ def aiter_sparse_decode_fwd(
     return out.view(b, s, h, d), None
 
 
+def _aiter_sparse_decode_fwd_aligned(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    *,
+    extra_k_cache: Optional[torch.Tensor],
+    extra_indices_in_kvcache: Optional[torch.Tensor],
+):
+    """gfx1250: aiter's fp8 decode kernel over KVLayout.V4_ALIGNED caches
+    [pages, page_size, 1, 640]; KV rows reach LDS by TDM gather. The kernel takes
+    Q as fp8 with the same per-64 ue8m0 scales as a KV row, so Q is packed here."""
+    from aiter.ops.triton.attention.pa_decode_sparse import pa_decode_sparse
+    from aiter.ops.triton.quant.fused_mxfp8_quant import (
+        fused_deepseek_v4_mxfp8_quant_q_pack,
+    )
+
+    b, s, h, d = q.shape
+    n = b * s
+    q_packed, q_rope = fused_deepseek_v4_mxfp8_quant_q_pack(q.reshape(n, h, d))
+    assert k_cache.dim() == 4 and k_cache.shape[2] == 1, k_cache.shape
+    idx = indices.reshape(-1)
+    assert idx.dtype == torch.int32 and idx.is_contiguous()
+    extra_kwargs = {}
+    if extra_k_cache is not None:
+        assert extra_k_cache.dim() == 4 and extra_k_cache.shape[2] == 1
+        extra_idx = extra_indices_in_kvcache.reshape(-1)
+        assert extra_idx.dtype == torch.int32 and extra_idx.is_contiguous()
+        extra_kwargs = dict(
+            extra_cache=extra_k_cache.view(torch.uint8).squeeze(2),
+            extra_indices=extra_idx,
+            extra_indptr=_uniform_indptr(
+                n, extra_indices_in_kvcache.shape[-1], str(q.device)
+            ),
+        )
+    if hip_attn_kv_splits() > 0:
+        extra_kwargs["kv_splits"] = hip_attn_kv_splits()
+    out = pa_decode_sparse(
+        q_packed,
+        k_cache.view(torch.uint8).squeeze(2),
+        idx,
+        _uniform_indptr(n, indices.shape[-1], str(q.device)),
+        attn_sink,
+        softmax_scale,
+        q_rope=q_rope,
+        use_lru_cache_partials=True,
+        **extra_kwargs,
+    )
+    return out.view(b, s, h, d), None
+
+
 def _apply_inverse_rope(
     out: torch.Tensor, inv_rope: Tuple[torch.Tensor, torch.Tensor]
 ) -> None:
@@ -169,15 +236,18 @@ def _apply_inverse_rope(
 
 def resolve_hip_flashmla_backend(backend: Optional[str] = None) -> str:
     """The HIP decode attention kernel name; "auto" (the default) is aiter's
-    gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere."""
+    gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere.
+    aiter_sparse is opt-in on gfx1250, where it changes the KV cache layout too."""
     if backend is None:
         backend = envs.SGLANG_HACK_FLASHMLA_BACKEND.get()
     if backend == "auto":
         return "aiter_sparse" if is_gfx95_supported() else "tilelang"
-    if backend == "aiter_sparse" and not is_gfx95_supported():
+    if backend == "aiter_sparse" and not (
+        is_gfx95_supported() or is_gfx1250_supported()
+    ):
         raise ValueError(
-            "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse needs gfx950 (aiter's gluon sparse "
-            "decode kernel); use auto or tilelang"
+            "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse needs gfx950 or gfx1250 (aiter's "
+            "gluon sparse decode kernels); use auto or tilelang"
         )
     return backend
 

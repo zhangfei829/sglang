@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
@@ -17,10 +18,8 @@ _FP8_INFO = torch.finfo(_FP8_DTYPE)
 _MLA_HEAD_DIM = 512  # full MLA token dim (elements per input row)
 _MLA_NOPE_DIM = 448  # nope sub-dim (elements)
 _MLA_TILE_SIZE = 64  # FP8 tile width (also rope copy stride)
-_MLA_SLOT_BYTES = 576  # bytes per slot in the paged FP8 cache
-_MLA_BF16_SLOT_ELEMS = _MLA_SLOT_BYTES // 2  # bf16-view slot stride (elements)
-_MLA_BF16_ROPE_OFFSET = _MLA_NOPE_DIM // 2  # bf16-view rope offset (elements)
-_MLA_SCALES_PER_TOKEN = 8  # UE8M0 scales per token (7 nope tiles + 1 padding)
+# V4_ALIGNED: the 640 B record of KVLayout.V4_ALIGNED, bf16 rope at byte 512
+_MLA_ALIGNED_ROPE_BYTE_OFFSET = 512
 _MLA_NUM_TILES = 8  # 7 nope quant tiles + 1 rope copy tile
 _MLA_ROPE_TILE_ID = 7  # tile id reserved for the rope copy
 
@@ -49,6 +48,7 @@ def _triton_fused_store_flashmla_kernel(
     BF16_SLOT_ELEMS: tl.constexpr,
     BF16_ROPE_OFFSET: tl.constexpr,
     SCALES_PER_TOKEN: tl.constexpr,
+    SCALE_REPEAT: tl.constexpr,
     ROPE_TILE_ID: tl.constexpr,
     UE8M0_BIAS: tl.constexpr,
     FP8_MIN: tl.constexpr,
@@ -102,9 +102,14 @@ def _triton_fused_store_flashmla_kernel(
 
         ue8m0 = (ceil_log2.to(tl.int32) + UE8M0_BIAS).to(tl.uint8)
         scale_offset = (
-            page * BYTES_PER_PAGE + S_OFFSET + slot * SCALES_PER_TOKEN + tile_id
+            page * BYTES_PER_PAGE
+            + S_OFFSET
+            + slot * SCALES_PER_TOKEN
+            + tile_id * SCALE_REPEAT
         )
         tl.store(cache_u8_ptr + scale_offset, ue8m0)
+        if SCALE_REPEAT == 2:
+            tl.store(cache_u8_ptr + scale_offset + 1, ue8m0)
 
 
 def triton_fused_store_flashmla(
@@ -112,11 +117,17 @@ def triton_fused_store_flashmla(
     cache: torch.Tensor,
     indices: torch.Tensor,
     page_size: int,
+    layout: KVLayout = KVLayout.V4,
 ) -> None:
     """Fused FP8 quantise + paged scatter for the SWA (flashmla) KV cache."""
     N = input.shape[0]
     if N == 0:
         return
+    assert layout.encoding is KVLayout.V4, layout
+    # slot i's data at i * slot_bytes, its scales at scale_base + i * scale_stride
+    slot_bytes, scale_base, scale_stride = layout.row_addressing(page_size)
+    aligned = layout is KVLayout.V4_ALIGNED
+    rope_byte_offset = _MLA_ALIGNED_ROPE_BYTE_OFFSET if aligned else _MLA_NOPE_DIM
 
     bytes_per_page = cache.shape[1]
     cache_fp8 = cache.view(_FP8_DTYPE)
@@ -133,14 +144,15 @@ def triton_fused_store_flashmla(
         PAGE_SIZE=page_size,
         BYTES_PER_PAGE=bytes_per_page,
         BYTES_PER_PAGE_BF16=bytes_per_page // 2,
-        S_OFFSET=page_size * _MLA_SLOT_BYTES,
+        S_OFFSET=scale_base,
         TILE_SIZE=_MLA_TILE_SIZE,
         HEAD_DIM=_MLA_HEAD_DIM,
         NOPE_DIM=_MLA_NOPE_DIM,
-        SLOT_BYTES=_MLA_SLOT_BYTES,
-        BF16_SLOT_ELEMS=_MLA_BF16_SLOT_ELEMS,
-        BF16_ROPE_OFFSET=_MLA_BF16_ROPE_OFFSET,
-        SCALES_PER_TOKEN=_MLA_SCALES_PER_TOKEN,
+        SLOT_BYTES=slot_bytes,
+        BF16_SLOT_ELEMS=slot_bytes // 2,
+        BF16_ROPE_OFFSET=rope_byte_offset // 2,
+        SCALES_PER_TOKEN=scale_stride,
+        SCALE_REPEAT=2 if aligned else 1,
         ROPE_TILE_ID=_MLA_ROPE_TILE_ID,
         UE8M0_BIAS=_UE8M0_EXPONENT_BIAS,
         FP8_MIN=_FP8_INFO.min,
@@ -253,9 +265,11 @@ def triton_fused_store_cache(
     *,
     page_size: int,
     type: Literal["flashmla", "indexer"],
+    layout: KVLayout = KVLayout.V4,
 ) -> None:
     """ROCm dispatch for fused_store_cache()."""
     if type == "flashmla":
-        triton_fused_store_flashmla(input, cache, indices, page_size)
+        triton_fused_store_flashmla(input, cache, indices, page_size, layout)
     else:
+        assert layout is KVLayout.V4, "the indexer cache has one layout"
         triton_fused_store_indexer(input, cache, indices, page_size)
