@@ -252,6 +252,21 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+class EngramTpLookup(IntEnum):
+    """How a small TP batch assembles its Engram rows from the per-rank shards.
+
+    ZERO_FILL: every rank zero-fills the rows it does not own, an integer all-reduce
+        rebuilds them, then each rank runs the whole wkv GEMM
+    FLOAT_ALL_REDUCE: the same rows through the group's float all-reduce
+    SHARDED_WKV: each rank projects only its own rows through its columns of wkv,
+        and the all-reduce sums the partial outputs
+    """
+
+    ZERO_FILL = 0
+    FLOAT_ALL_REDUCE = 1
+    SHARDED_WKV = 2
+
+
 def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     return lambda: (
         best
@@ -2168,6 +2183,13 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # EngramTpLookup for batches of at most ..._MAX_TOKENS tokens; larger batches
+    # (prefill) keep ZERO_FILL: its all-reduce moves the rows, not the wkv output,
+    # which is 4x wider.
+    SGLANG_OPT_ENGRAM_TP_LOOKUP = EnvInt(EngramTpLookup.ZERO_FILL)
+    # 128 tokens of fp32 partials are 12.5 MiB, under the 16 MiB custom all-reduce
+    # buffer on ROCm; not measured above that.
+    SGLANG_OPT_ENGRAM_TP_LOOKUP_MAX_TOKENS = EnvInt(128)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
