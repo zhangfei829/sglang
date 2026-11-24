@@ -54,7 +54,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
     find_loaded_library,
 )
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
-from sglang.srt.environ import envs
+from sglang.srt.environ import EngramTpLookup, envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
@@ -99,6 +99,9 @@ logger = logging.getLogger(__name__)
 
 
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+
+# K tile of the dot_scaled MXFP8 GEMM (kernels/ops/gemm/mxfp8_amd_gfx95.py, BLOCK_K)
+MXFP8_GEMM_K_TILE = 128
 
 _is_hip = is_hip()
 
@@ -1293,6 +1296,14 @@ def _engram_table_is_mxfp4(config) -> bool:
     return quant == "mxfp4"
 
 
+def tp_lookup_for(num_tokens: int) -> int:
+    """The EngramTpLookup a TP batch of ``num_tokens`` takes; batches over the token
+    limit keep ZERO_FILL."""
+    if num_tokens > envs.SGLANG_OPT_ENGRAM_TP_LOOKUP_MAX_TOKENS.get():
+        return EngramTpLookup.ZERO_FILL
+    return envs.SGLANG_OPT_ENGRAM_TP_LOOKUP.get()
+
+
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
     e4m3 rows, or with `mxfp4` E2M1 pairs [rows, dim // 2] as the checkpoint
@@ -1355,6 +1366,12 @@ class EngramEmbedding(nn.Module):
                 raise ValueError("INT8 Engram requires device-local table shards")
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        # [first, last) hash columns of this rank's shard; None when the shards do
+        # not follow the columns
+        self.own_columns: Optional[tuple[int, int]] = None
+        if self._cols_per_rank is not None:
+            first = tp_rank * self._cols_per_rank
+            self.own_columns = (first, first + self._cols_per_rank)
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1554,8 +1571,31 @@ class EngramEmbedding(nn.Module):
             return self.new_rows(indices)
         values = self._owned_rows(indices)
         if self.tp_size > 1:
+            if tp_lookup_for(indices.shape[0]) >= EngramTpLookup.FLOAT_ALL_REDUCE:
+                # x + 0 + 0 + 0 is exact in bf16; only -0 comes back as +0.
+                return tensor_model_parallel_all_reduce(values)
             values = self._reduce_owned_rows(values)
         return values
+
+    @property
+    def column_sharded(self) -> bool:
+        """Whether this rank holds whole hash columns that it alone reads: the
+        per-rank shard of the all-reduce lookup, not a peer mapping, a shared host
+        table or DP."""
+        return (
+            self.tp_size > 1
+            and self.own_columns is not None
+            and self.peer is None
+            and not self._shared
+            and self.rows > 0
+            and get_parallel().attn_dp_size == 1
+        )
+
+    def owned_columns(self, indices: torch.Tensor) -> torch.Tensor:
+        """indices [T, n_hash_cols] -> this rank's columns of every token, dequantized:
+        [T, cols_per_rank * dim] bf16. Needs `column_sharded`."""
+        first, last = self.own_columns
+        return self._owned_rows(indices[:, first:last].contiguous()).flatten(-2)
 
     def _reduce_owned_rows(self, values: torch.Tensor) -> torch.Tensor:
         if _is_hip and values.is_cuda:
@@ -1848,6 +1888,81 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        # wkv input features [first, last) fed by this rank's hash columns
+        self._own_features: Optional[tuple[int, int]] = None
+        if self.embed.own_columns is not None:
+            first, last = self.embed.own_columns
+            self._own_features = (first * layout.head_dim, last * layout.head_dim)
+
+    @functools.cached_property
+    def _wkv_takes_column_slices(self) -> bool:
+        """Whether wkv can run on a column slice of its weight: the dot_scaled MXFP8
+        GEMM reads [N, K] fp8 rows and [N, K // 32] ue8m0 scales by stride, so a slice
+        is a view. Resolved at the first forward, after the weights are processed."""
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        method = self.wkv.quant_method
+        if not (
+            isinstance(method, Fp8LinearMethod)
+            and method.block_fp8_as_mxfp8
+            and method.mxfp8_dense_backend.is_gfx95_dot_scaled()
+            and self.wkv.block_fp8_mxfp8_ready
+        ):
+            return False
+        first, last = self._own_features
+        # the GEMM tiles K by 128 and one scale covers 32 features
+        aligned = first % MXFP8_GEMM_K_TILE == 0 and last % MXFP8_GEMM_K_TILE == 0
+        if aligned:
+            logger.info(
+                "engram %d: wkv on this rank's input features [%d, %d), all-reduce of the output",
+                self.layer_hash_index,
+                first,
+                last,
+            )
+        return aligned
+
+    def _sharded_kv(self, hash_ids: torch.Tensor) -> torch.Tensor:
+        """wkv of the whole lookup, as the sum over ranks of each rank's own rows times
+        its own columns of the weight. The per-32 activation quant never crosses a
+        table row, so every rank quantizes exactly what the whole-row GEMM would;
+        only the fp32 summation order differs from it."""
+        from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import (
+            dot_scaled_mxfp8_blockscaled_linear,
+        )
+        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+            mxfp8_e4m3_quantize,
+        )
+
+        first, last = self._own_features
+        x_q, x_scale = mxfp8_e4m3_quantize(self.embed.owned_columns(hash_ids))
+        partial = dot_scaled_mxfp8_blockscaled_linear(
+            input=x_q,
+            weight=self.wkv.weight[:, first:last],
+            weight_scale=self.wkv.weight_scale_inv_mx[
+                :, first // FP8_BLOCK_SIZE : last // FP8_BLOCK_SIZE
+            ],
+            input_scale=x_scale,
+            # fp32 partials: rounding each rank's share to bf16 before the sum would
+            # round four times where the whole GEMM rounds once
+            output_dtype=torch.float32,
+        )
+        return tensor_model_parallel_all_reduce(partial).to(torch.bfloat16)
+
+    def _use_sharded_wkv(
+        self,
+        hash_ids: torch.Tensor,
+        forward_batch: Optional[ForwardBatch],
+        cp_all_tokens: bool,
+    ) -> bool:
+        return (
+            hash_ids.shape[0] > 0
+            and tp_lookup_for(hash_ids.shape[0]) == EngramTpLookup.SHARDED_WKV
+            and not cp_all_tokens
+            and self.embed.column_sharded
+            and not self.embed.staged_by_scheduler
+            and (forward_batch is None or forward_batch.engram_staged_rows is None)
+            and self._wkv_takes_column_slices
+        )
 
     def forward(
         self,
@@ -1861,6 +1976,18 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
+        if self._use_sharded_wkv(hash_ids, forward_batch, cp_all_tokens):
+            image_ids = input_ids if self.image_token_id is not None else None
+            return engram_gate(
+                x,
+                self._sharded_kv(hash_ids),
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                image_ids,
+                self.image_token_id,
+            )
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
