@@ -191,9 +191,10 @@ def _engram_xchg_gather_kernel(
         tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
 
 
-@triton.jit(do_not_specialize=["words"])
+# Batch sizes vary per call; a constexpr or specialized size compiles a kernel per shape.
+@triton.jit(do_not_specialize=["words", "nprog"])
 def _engram_xchg_unpack_kernel(
-    ll_ptr, out_ptr, ctrl, words, max_spins, NPROG: tl.constexpr, BLOCK: tl.constexpr
+    ll_ptr, out_ptr, ctrl, words, max_spins, nprog, BLOCK: tl.constexpr
 ):
     # LL words [words] of this rank's rows -> out, two bf16 a word.
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -203,7 +204,7 @@ def _engram_xchg_unpack_kernel(
     out = out_ptr.to(tl.pointer_type(tl.int32))
     tl.store(out + i, (w & _LOW).to(tl.int32), mask=mask)
     # The last program starts the next exchange; every program has read SEQ by now.
-    if tl.atomic_add(ctrl + _DONE, 1, sem="relaxed", scope="gpu") == NPROG - 1:
+    if tl.atomic_add(ctrl + _DONE, 1, sem="relaxed", scope="gpu") == nprog - 1:
         tl.store(ctrl + _DONE, 0)
         tl.store(ctrl + _SEQ, seq + 1)
 
@@ -267,4 +268,4 @@ def unpack(*, ll, out, ctrl, words: int, max_spins: int):
     """Wait for `words` LL words of this rank's rows, write them to `out` (bf16,
     2 * words values), then start the next exchange. Runs one program at least."""
     nprog = max(triton.cdiv(words, UNPACK_WORDS), 1)
-    _engram_xchg_unpack_kernel[(nprog,)](ll, out, ctrl, words, max_spins, NPROG=nprog, BLOCK=UNPACK_WORDS)
+    _engram_xchg_unpack_kernel[(nprog,)](ll, out, ctrl, words, max_spins, nprog, BLOCK=UNPACK_WORDS)
