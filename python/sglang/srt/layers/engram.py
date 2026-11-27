@@ -1633,7 +1633,6 @@ class EngramEmbedding(nn.Module):
             max_rows=envs.SGLANG_OPT_ENGRAM_DP_EXCHANGE_MAX_ROWS.get(),
             n_cols=self._cols_per_rank * self.tp_size,
             dim=self.dim,
-            id_dtype=torch.int64,
         )
 
     @property

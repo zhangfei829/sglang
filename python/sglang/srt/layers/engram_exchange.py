@@ -7,10 +7,11 @@ buffer, and reduce-scatters it: two library collectives a layer, and 3/4 of the
 bytes are zeros.
 
 Here the ranks exchange through one MORI cco symmetric window instead, in three
-launches (see `kernels/ops/embeddings/engram_exchange.py`): a rank pushes each
-owner its ids of the owner's columns; every owner looks them up with the arithmetic
-of `engram_gather` and stores the rows straight into the requester's slot; the
-requester waits until all owners have done so. The rows are the bytes the
+launches of LL words, which need no fence (see
+`kernels/ops/embeddings/engram_exchange.py`): a rank pushes each owner its ids of
+the owner's columns; every owner looks them up with the arithmetic of
+`engram_gather` and pushes the rows into the requester's slot; the requester waits
+for them and unpacks them. The rows are the bytes the
 collective path returns.
 
 Every rank must call `lookup` the same number of times with the same `sizes`.
@@ -42,7 +43,6 @@ class EngramPeerExchange:
         max_rows: int,
         n_cols: int,
         dim: int,
-        id_dtype: torch.dtype,
         max_spins: int = _MAX_SPINS,
     ):
         """Collective. `broadcast(obj)` returns rank 0's `obj` on every rank;
@@ -63,54 +63,41 @@ class EngramPeerExchange:
 
         uid = broadcast(Communicator.get_unique_id() if rank == 0 else None)
         self._comm = Communicator.init(world, rank, uid, per_rank_vmm=_PER_RANK_VMM)
-        id_bytes = torch.empty((), dtype=id_dtype).element_size()
+        # LL words (int64): ids [src rank][max_rows][cols_per_rank]; rows two bf16 a word.
         self._arena = SymmArena(
             self._comm,
-            [
-                ("ctrl", kernels.CTRL_WORDS * 8),
-                ("ids", max_rows * n_cols * id_bytes),
-                ("rows", max_rows * n_cols * dim * 2),
-            ],
+            [("ids", max_rows * n_cols * 8), ("rows", max_rows * n_cols * dim * 4)],
         )
         requirements = cco_raw.DevCommRequirements()
         requirements.gda_connection_type = cco_raw.GDA_CONNECTION_NONE
         self._dev = self._comm.create_dev_comm(requirements)
-        if self._dev.lsa_size != world:
+        if self._dev.lsa_size != world or self._dev.lsa_rank != rank:
             raise RuntimeError(
-                f"engram peer exchange needs all {world} ranks in one load/store "
-                f"team, got {self._dev.lsa_size}"
+                f"engram peer exchange needs all {world} ranks in one load/store team "
+                f"in tp order, got rank {self._dev.lsa_rank} of {self._dev.lsa_size}"
             )
-        # Rank p's copy of a region sits (p - me) strides from this rank's.
-        stride, me = self._dev.per_rank_size, self._dev.lsa_rank
-
-        def region(name: str, peer: int, shape: tuple, dtype: torch.dtype):
-            ptr = self._arena.local_ptr(name) + (peer - me) * stride
-            return from_gpu_ptr(ptr, shape, dtype)
-
-        self._rows = [
-            region("rows", p, (max_rows * n_cols, dim), torch.bfloat16)
-            for p in range(world)
-        ]
-        self._ctrl = region("ctrl", me, (kernels.CTRL_WORDS,), torch.int64)
-        if me != rank:
-            raise RuntimeError(f"cco rank {me} is not tp rank {rank}")
-        # The kernels address region `name` of rank p at base + (p - me) * stride + off[name].
-        off = {name: self._arena.offset(name) for name in ("ctrl", "ids", "rows")}
-        base = self._arena.local_ptr("ctrl") - off["ctrl"]
+        # The kernels address region `name` of rank p at base + (p - rank) * stride + off[name].
+        off = {name: self._arena.offset(name) for name in ("ids", "rows")}
+        base = self._arena.local_ptr("ids") - off["ids"]
         assert all(self._arena.local_ptr(x) == base + o for x, o in off.items()), off
-        self._rows_off = off["rows"]
+        self._ll_rows = from_gpu_ptr(
+            self._arena.local_ptr("rows"), (max_rows * n_cols * dim // 2,), torch.int64
+        )
+        self._out = torch.empty(max_rows * n_cols, dim, dtype=torch.bfloat16, device="cuda")
+        self._ctrl = torch.zeros(kernels.CTRL_WORDS, dtype=torch.int64, device="cuda")
+        self._ctrl[kernels.SEQ] = 1
         self._addr = dict(
+            ctrl=self._ctrl,
             base=base,
-            stride=stride,
+            stride=self._dev.per_rank_size,
             ids_off=off["ids"],
-            ctrl_off=off["ctrl"],
-            me=me,
+            me=rank,
             k=self.cols_per_rank,
             n_cols=n_cols,
             max_rows=max_rows,
         )
+        self._rows_off = off["rows"]
         self._arena.zero()
-        self._ctrl[kernels.SEQ] = 1
         torch.cuda.synchronize()
         self._comm.barrier()
         logger.info(
@@ -143,14 +130,21 @@ class EngramPeerExchange:
             max_spins=self._max_spins,
             **addr,
         )
-        kernels.finish(self._ctrl, self._max_spins, self.world)
+        out = self._out[: n * self.n_cols]
+        kernels.unpack(
+            ll=self._ll_rows,
+            out=out,
+            ctrl=self._ctrl,
+            words=out.numel() // 2,
+            max_spins=self._max_spins,
+        )
         self._lookups += 1
         if (
             self._lookups % _CHECK_EVERY == 0
             and not torch.cuda.is_current_stream_capturing()
         ):
             self.check()
-        return self._rows[self.rank][: n * self.n_cols].view(n, self.n_cols, self.dim)
+        return out.view(n, self.n_cols, self.dim)
 
     def check(self) -> None:
         """Raise if a wait of this rank has given up. Syncs the device."""

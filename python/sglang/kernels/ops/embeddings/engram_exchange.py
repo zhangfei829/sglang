@@ -1,46 +1,44 @@
 """Kernels of the engram peer exchange (`srt/layers/engram_exchange.py`).
 
 Every rank owns one region of a MORI cco symmetric window; rank p's copy of an
-offset sits (p - me) * stride bytes from this rank's. A lookup is three launches:
+offset sits (p - me) * stride bytes from this rank's. Everything that crosses
+GPUs is a low-latency (LL) word: an int64 whose high half is the exchange number
+and whose low half is the payload, stored in one piece. A reader polls a word
+until its high half is the current exchange, so no fence, flag or counter crosses
+GPUs; on gfx1250 an agent- or system-scope fence writes back the whole L2.
 
-  publish  push this rank's ids of the columns rank p owns into p's `ids` slot
-           [me], then set word IDS_SEQ + me of p's control line;
-  gather   for every requester p: wait for p's ids, look its rows up in the local
-           table shard and store them into p's `rows`, then set word DONE_SEQ +
-           me of p's control line;
-  finish   wait until every rank has set DONE_SEQ of this line, start the next
-           exchange (SEQ + 1).
+A lookup is three launches:
 
-A control word has one writer, and waiters poll their own line. Within a launch
-the last program to arrive at a per-target counter sets the word.
+  publish  push this rank's ids of the columns rank p owns into p's `ids` slot [me];
+  gather   for every requester p: wait for p's ids, look them up in the local
+           table shard and push the rows, two bf16 a word, into p's `rows`;
+  unpack   wait for this rank's rows and write them out as plain bf16; the last
+           program starts the next exchange.
 """
 
 import triton
 import triton.language as tl
-from mori.ir.triton import cco
 
 from sglang.kernels.ops.embeddings.engram_gather import _E8M0_ZERO, _dequant_rows
 
-# int64 words of a rank's control line
+# int64 words of the local control tensor
 SEQ = 0  # the exchange in flight; starts at 1
 ERR = 1  # SEQ of the first exchange whose wait gave up, else 0
-IDS_SEQ = 8  # + p: last exchange whose ids rank p has pushed here
-DONE_SEQ = 16  # + p: last exchange for which rank p has stored this rank's rows
-PUB_CNT = 24  # + p: publish programs done pushing to rank p
-GAT_CNT = 32  # + p: gather programs done storing to rank p
-CTRL_WORDS = 64  # 512 B; the cco arena aligns regions to 256 B
+DONE = 2  # unpack programs done with the current exchange
+CTRL_WORDS = 4
 MAX_WORLD = 8
 # Triton kernels can only read module globals declared constexpr.
 _SEQ = tl.constexpr(SEQ)
 _ERR = tl.constexpr(ERR)
-_IDS_SEQ = tl.constexpr(IDS_SEQ)
-_DONE_SEQ = tl.constexpr(DONE_SEQ)
-_PUB_CNT = tl.constexpr(PUB_CNT)
-_GAT_CNT = tl.constexpr(GAT_CNT)
+_DONE = tl.constexpr(DONE)
 
-# Tokens a publish program pushes; rows a gather program looks up. Arbitrary.
+# Tokens a publish program pushes, rows a gather program looks up, LL words an
+# unpack program reads. Arbitrary.
 PUB_TOKENS = 64
 GATHER_ROWS = 16
+UNPACK_WORDS = 2048
+LOW_BITS = 0xFFFFFFFF
+_LOW = tl.constexpr(LOW_BITS)
 
 
 @triton.jit
@@ -49,40 +47,58 @@ def _i64_ptr(addr):
 
 
 @triton.jit
-def _spin(word_ptr, seq, ctrl, max_spins):
-    # Poll a word of this rank's line until it reaches `seq`; on giving up record
-    # the exchange in ERR and go on, so a lost rank never hangs the GPU.
+def _poll(ptr, mask, seq, ctrl, max_spins):
+    # LL words at `ptr` (this GPU's memory), polled until all carry `seq`; a wait
+    # that gives up records the exchange in ERR and goes on with what it has.
+    w = tl.load(ptr, mask=mask, other=0, cache_modifier=".cv", volatile=True)
     spins = 0
-    seen = tl.load(word_ptr, cache_modifier=".cv", volatile=True)
-    while (seen < seq) & (spins < max_spins):
-        seen = tl.load(word_ptr, cache_modifier=".cv", volatile=True)
+    stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
+    while (stale != 0) & (spins < max_spins):
+        w = tl.load(ptr, mask=mask, other=0, cache_modifier=".cv", volatile=True)
+        stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
         spins += 1
     if spins >= max_spins:
         tl.store(ctrl + _ERR, seq)
+    return w
 
 
 @triton.jit
-def _arrive(counter, nprog, word_ptr, seq):
-    # This program's stores are done; the last of `nprog` programs sets the word.
-    tl.debug_barrier()
-    cco.system_fence(0)
-    tl.debug_barrier()
-    old = tl.atomic_add(counter, 1, sem="acq_rel", scope="sys")
-    if old == nprog - 1:
-        tl.store(counter, 0)
-        cco.system_fence(0)
-        tl.store(word_ptr, seq)
+def _bf16_bits(
+    w_ptr,
+    s_ptr,
+    local,
+    owned,
+    offs,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # bf16 bits (in int64) of table rows `local` at columns `offs`; zeros where not owned.
+    vals = _dequant_rows(
+        w_ptr.to(tl.int64),
+        s_ptr.to(tl.int64),
+        local[:, None],
+        offs,
+        owned[:, None],
+        DIM,
+        BLK,
+        E8M0_ZERO,
+        MXFP4,
+    )
+    vals = tl.where(owned[:, None], vals, 0.0).to(tl.bfloat16)
+    return vals.to(tl.uint16, bitcast=True).to(tl.int64)
 
 
 @triton.jit
 def _publish_kernel(
     idx_ptr,
+    ctrl,
     n,
     mine,
     base,
     stride,
     ids_off,
-    ctrl_off,
     ME: tl.constexpr,
     K: tl.constexpr,
     KP: tl.constexpr,
@@ -90,32 +106,28 @@ def _publish_kernel(
     MAX_ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
 ):
-    # idx [n, N_COLS] int64; rank p's slot [me] gets [mine, K] (padded tokens 0).
+    # idx [n, N_COLS] int64; rank p's slot [me] gets [mine, K] words, padded tokens id 0.
     p = tl.program_id(0).to(tl.int64)
-    c = tl.program_id(1)
-    nprog = tl.maximum(tl.cdiv(mine, CHUNK), 1)
-    ctrl = _i64_ptr(base + ctrl_off)
-    seq = tl.load(ctrl + _SEQ)
-    peer = base + (p - ME) * stride
-    tok = c * CHUNK + tl.arange(0, CHUNK)[:, None]
+    tok = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)[:, None]
     j = tl.arange(0, KP)[None, :]
+    seq = tl.load(ctrl + _SEQ)
     v = tl.load(idx_ptr + tok * N_COLS + p * K + j, mask=(tok < n) & (j < K), other=0)
-    dst = _i64_ptr(peer + ids_off) + (ME * MAX_ROWS + tok) * K + j
-    tl.store(dst, v, mask=(tok < mine) & (j < K))
-    _arrive(ctrl + _PUB_CNT + p, nprog, _i64_ptr(peer + ctrl_off) + _IDS_SEQ + ME, seq)
+    word = (seq << 32) | (v & _LOW)
+    dst = _i64_ptr(base + (p - ME) * stride + ids_off) + (ME * MAX_ROWS + tok) * K + j
+    tl.store(dst, word, mask=(tok < mine) & (j < K))
 
 
 @triton.jit
 def _gather_kernel(
     w_ptr,
     s_ptr,
+    ctrl,
     row_lo,
     row_hi,
     base,
     stride,
     ids_off,
     rows_off,
-    ctrl_off,
     max_spins,
     s0,
     s1,
@@ -139,120 +151,101 @@ def _gather_kernel(
     b = tl.program_id(0)
     p = tl.program_id(1).to(tl.int64)
     size = tl.where(p == 0, s0, tl.where(p == 1, s1, tl.where(p == 2, s2, s3)))
-    size = tl.where(p < 4, size, tl.where(p == 4, s4, tl.where(p == 5, s5, tl.where(p == 6, s6, s7))))
-    nrow = size * K
-    nprog = tl.maximum(tl.cdiv(nrow, ROWS), 1)
-    if b < nprog:
-        ctrl = _i64_ptr(base + ctrl_off)
+    size = tl.where(
+        p < 4, size, tl.where(p == 4, s4, tl.where(p == 5, s5, tl.where(p == 6, s6, s7)))
+    )
+    row = b * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    valid = row < size * K
+    if b * ROWS < size * K:
         seq = tl.load(ctrl + _SEQ)
-        _spin(ctrl + _IDS_SEQ + p, seq, ctrl, max_spins)
-        cco.system_fence(0)
-        row = b * ROWS + tl.arange(0, ROWS).to(tl.int64)
-        valid = row < nrow
-        idx = tl.load(_i64_ptr(base + ids_off) + p * MAX_ROWS * K + row, mask=valid, other=0)
-        dst = (row // K) * N_COLS + ME * K + row % K
+        ids = _i64_ptr(base + ids_off) + p * MAX_ROWS * K + row
+        idx = _poll(ids, valid, seq, ctrl, max_spins) & _LOW
         # Ids outside this shard come out as zeros, as in the collective path.
         owned = valid & (idx >= row_lo) & (idx < row_hi)
         local = tl.where(owned, idx - row_lo, 0)
-        offs = tl.arange(0, DIM)
-        vals = _dequant_rows(
-            w_ptr.to(tl.int64),
-            s_ptr.to(tl.int64),
-            local[:, None],
-            offs[None, :],
-            owned[:, None],
-            DIM,
-            BLK,
-            E8M0_ZERO,
-            MXFP4,
-        )
-        out = tl.where(owned[:, None], vals, 0.0)
-        peer = base + (p - ME) * stride
-        rows = (peer + rows_off).to(tl.pointer_type(tl.bfloat16))
-        tl.store(rows + dst[:, None] * DIM + offs[None, :], out.to(tl.bfloat16), mask=valid[:, None])
-        _arrive(ctrl + _GAT_CNT + p, nprog, _i64_ptr(peer + ctrl_off) + _DONE_SEQ + ME, seq)
+        half = tl.arange(0, DIM // 2)[None, :]
+        even = _bf16_bits(w_ptr, s_ptr, local, owned, 2 * half, DIM, BLK, E8M0_ZERO, MXFP4)
+        odd = _bf16_bits(w_ptr, s_ptr, local, owned, 2 * half + 1, DIM, BLK, E8M0_ZERO, MXFP4)
+        word = (seq << 32) | (odd << 16) | even
+        dst = (row // K) * N_COLS + ME * K + row % K
+        rows = _i64_ptr(base + (p - ME) * stride + rows_off)
+        tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
 
 
 @triton.jit
-def _finish_kernel(ctrl_ptr, max_spins, WORLD: tl.constexpr):
-    seq = tl.load(ctrl_ptr + _SEQ)
-    for p in tl.static_range(WORLD):
-        _spin(ctrl_ptr + _DONE_SEQ + p, seq, ctrl_ptr, max_spins)
-    # Acquire: the rows peers stored before their words must not come from a stale cache.
-    cco.system_fence(0)
-    tl.store(ctrl_ptr + _SEQ, seq + 1)
+def _unpack_kernel(
+    ll_ptr, out_ptr, ctrl, words, max_spins, NPROG: tl.constexpr, BLOCK: tl.constexpr
+):
+    # LL words [words] of this rank's rows -> out, two bf16 a word.
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < words
+    seq = tl.load(ctrl + _SEQ)
+    w = _poll(ll_ptr + i, mask, seq, ctrl, max_spins)
+    out = out_ptr.to(tl.pointer_type(tl.int32))
+    tl.store(out + i, (w & _LOW).to(tl.int32), mask=mask)
+    # The last program starts the next exchange; every program has read SEQ by now.
+    if tl.atomic_add(ctrl + _DONE, 1, sem="relaxed", scope="gpu") == NPROG - 1:
+        tl.store(ctrl + _DONE, 0)
+        tl.store(ctrl + _SEQ, seq + 1)
 
 
-def publish(*, idx, n, mine, base, stride, ids_off, ctrl_off, me, world, k, n_cols, max_rows):
-    """Push this rank's ids ([n, n_cols] int64, padded to `mine` tokens) to their
-    owners and announce them."""
+def publish(*, idx, ctrl, n, mine, base, stride, ids_off, me, world, k, n_cols, max_rows):
+    """Push this rank's ids ([n, n_cols] int64, padded to `mine` tokens) to their owners."""
     _publish_kernel[(world, max(triton.cdiv(mine, PUB_TOKENS), 1))](
         idx,
+        ctrl,
         n,
         mine,
         base,
         stride,
         ids_off,
-        ctrl_off,
         ME=me,
         K=k,
         KP=triton.next_power_of_2(k),
         N_COLS=n_cols,
         MAX_ROWS=max_rows,
         CHUNK=PUB_TOKENS,
-        extern_libs=cco.get_extern_libs(),
     )
 
 
 def gather(
-    *,
-    table,
-    sizes,
-    base,
-    stride,
-    ids_off,
-    rows_off,
-    ctrl_off,
-    max_spins,
-    me,
-    k,
-    n_cols,
-    max_rows,
+    *, table, sizes, ctrl, base, stride, ids_off, rows_off, max_spins, me, k, n_cols, max_rows
 ):
-    """Look up every requester's ids in this rank's shard and store the rows into
-    the requesters' buffers. `table` is (weight_ptr, scale_ptr, row_lo, row_hi,
-    dim, block_size, mxfp4)."""
+    """Look up every requester's ids in this rank's shard and push the rows into the
+    requesters' buffers. `table` is (weight_ptr, scale_ptr, row_lo, row_hi, dim,
+    block_size, mxfp4); ids must fit in 32 bits."""
     w_ptr, s_ptr, row_lo, row_hi, dim, blk, mxfp4 = table
     world = len(sizes)
-    assert world <= MAX_WORLD, world
+    assert world <= MAX_WORLD and row_hi <= LOW_BITS, (world, row_hi)
     padded = list(sizes) + [0] * (MAX_WORLD - world)
-    blocks = max(triton.cdiv(max(sizes) * k, GATHER_ROWS), 1)
-    _gather_kernel[(blocks, world)](
-        w_ptr,
-        s_ptr,
-        row_lo,
-        row_hi,
-        base,
-        stride,
-        ids_off,
-        rows_off,
-        ctrl_off,
-        max_spins,
-        *padded,
-        ME=me,
-        K=k,
-        N_COLS=n_cols,
-        MAX_ROWS=max_rows,
-        DIM=dim,
-        BLK=blk,
-        ROWS=GATHER_ROWS,
-        E8M0_ZERO=_E8M0_ZERO,
-        MXFP4=mxfp4,
-        extern_libs=cco.get_extern_libs(),
-    )
+    blocks = triton.cdiv(max(sizes) * k, GATHER_ROWS)
+    if blocks:
+        _gather_kernel[(blocks, world)](
+            w_ptr,
+            s_ptr,
+            ctrl,
+            row_lo,
+            row_hi,
+            base,
+            stride,
+            ids_off,
+            rows_off,
+            max_spins,
+            *padded,
+            ME=me,
+            K=k,
+            N_COLS=n_cols,
+            MAX_ROWS=max_rows,
+            DIM=dim,
+            BLK=blk,
+            ROWS=GATHER_ROWS,
+            E8M0_ZERO=_E8M0_ZERO,
+            MXFP4=mxfp4,
+        )
 
 
-def finish(ctrl, max_spins: int, world: int):
-    """Block the stream until every rank has stored this rank's rows; then start
-    the next exchange."""
-    _finish_kernel[(1,)](ctrl, max_spins, WORLD=world, extern_libs=cco.get_extern_libs())
+def unpack(*, ll, out, ctrl, words: int, max_spins: int):
+    """Wait for `words` LL words of this rank's rows, write them to `out` (bf16,
+    2 * words values), then start the next exchange. Runs one program at least."""
+    nprog = max(triton.cdiv(words, UNPACK_WORDS), 1)
+    _unpack_kernel[(nprog,)](ll, out, ctrl, words, max_spins, NPROG=nprog, BLOCK=UNPACK_WORDS)
