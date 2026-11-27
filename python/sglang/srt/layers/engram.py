@@ -1650,6 +1650,17 @@ class EngramEmbedding(nn.Module):
             and parallel.attn_cp_size == 1
         )
 
+    def takes_peer_exchange(
+        self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Whether this batch's lookup goes through the peer exchange; every rank
+        answers alike."""
+        return (
+            self._peer_exchange is not None
+            and forward_batch is not None
+            and self._exchange_sizes(indices, forward_batch) is not None
+        )
+
     def _exchange_sizes(
         self, indices: torch.Tensor, forward_batch: ForwardBatch
     ) -> Optional[list[int]]:
@@ -1985,6 +1996,41 @@ class Engram(nn.Module):
             and self._wkv_takes_column_slices
         )
 
+    def prefetch_kv(
+        self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> Optional[torch.Tensor]:
+        """wkv of this layer's rows when they come through the peer exchange, else
+        None. It reads the hash ids only, not the hidden state, so it may run ahead
+        of the layer on another stream; `forward(kv=...)` then only gates."""
+        if (
+            forward_batch is None
+            or forward_batch.engram_staged_rows is not None
+            or self.embed.staged_by_scheduler
+            or self._use_sharded_wkv(hash_ids, forward_batch, False)
+            or not self.embed.takes_peer_exchange(hash_ids, forward_batch)
+        ):
+            return None
+        emb = self.embed(hash_ids, forward_batch)
+        if emb.shape[0] == 0:
+            return emb
+        kv, _ = self.wkv(emb.flatten(-2))
+        return kv
+
+    def _gate(
+        self, x: torch.Tensor, kv: torch.Tensor, input_ids: torch.Tensor
+    ) -> torch.Tensor:
+        image_ids = input_ids if self.image_token_id is not None else None
+        return engram_gate(
+            x,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            image_ids,
+            self.image_token_id,
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1993,21 +2039,14 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer; `kv` from `prefetch_kv` when it ran ahead."""
+        if kv is not None:
+            return x if x.shape[0] == 0 else self._gate(x, kv, input_ids)
         if self._use_sharded_wkv(hash_ids, forward_batch, cp_all_tokens):
-            image_ids = input_ids if self.image_token_id is not None else None
-            return engram_gate(
-                x,
-                self._sharded_kv(hash_ids),
-                self.q_weight,
-                self.k_weight,
-                self.eps,
-                self.clamp_value,
-                image_ids,
-                self.image_token_id,
-            )
+            return self._gate(x, self._sharded_kv(hash_ids), input_ids)
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -2026,17 +2065,7 @@ class Engram(nn.Module):
             # empty M.
             return x
         kv, _ = self.wkv(emb.flatten(-2))
-        image_ids = input_ids if self.image_token_id is not None else None
-        return engram_gate(
-            x,
-            kv,
-            self.q_weight,
-            self.k_weight,
-            self.eps,
-            self.clamp_value,
-            image_ids,
-            self.image_token_id,
-        )
+        return self._gate(x, kv, input_ids)
 
     def embed_rows(
         self,
