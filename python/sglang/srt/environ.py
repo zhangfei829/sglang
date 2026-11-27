@@ -267,6 +267,20 @@ class EngramTpLookup(IntEnum):
     SHARDED_WKV = 2
 
 
+class EngramDpLookup(IntEnum):
+    """How DP-attention ranks get the Engram rows of their tokens from the per-rank
+    table shards.
+
+    COLLECTIVE: gather every rank's ids, look up into a zero-filled global buffer,
+        reduce-scatter (or the all-to-all exchange where the platform has it)
+    PEER_EXCHANGE: ids and rows go through a MORI cco symmetric window; every rank
+        stores its columns straight into the token owner's buffer
+    """
+
+    COLLECTIVE = 0
+    PEER_EXCHANGE = 1
+
+
 def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     return lambda: (
         best
@@ -2190,6 +2204,11 @@ class Envs:
     # 128 tokens of fp32 partials are 12.5 MiB, under the 16 MiB custom all-reduce
     # buffer on ROCm; not measured above that.
     SGLANG_OPT_ENGRAM_TP_LOOKUP_MAX_TOKENS = EnvInt(128)
+    # EngramDpLookup under DP attention with per-rank host shards; needs MORI cco.
+    SGLANG_OPT_ENGRAM_DP_LOOKUP = EnvInt(EngramDpLookup.COLLECTIVE)
+    # Tokens one rank may bring to a peer-exchange lookup; larger batches take the
+    # collective. 16384 is the prefill chunk; the window holds this many rows a rank.
+    SGLANG_OPT_ENGRAM_DP_EXCHANGE_MAX_ROWS = EnvInt(16384)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
