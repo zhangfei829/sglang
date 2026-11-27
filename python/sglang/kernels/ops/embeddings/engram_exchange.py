@@ -52,6 +52,10 @@ LOW_BITS = 0xFFFFFFFF
 # in the writer's L2 until evicted (a 20 ms stall, or a hang when both GPUs only
 # spin); ".wt" is th:TH_STORE_BYPASS scope:SCOPE_SYS on gfx1250.
 _TO_PEER = tl.constexpr(".wt")
+# Polls of words a peer stores. Peer stores land in this GPU's L2: ".cv" (th:TH_LOAD_BYPASS
+# scope:SCOPE_SYS) reads memory behind it and saw a word seconds late that a plain read saw;
+# ".cg" is scope:SCOPE_DEV, which skips the CU caches and reads L2.
+_FROM_PEER = tl.constexpr(".cg")
 _LOW = tl.constexpr(LOW_BITS)
 
 
@@ -64,11 +68,11 @@ def _i64_ptr(addr):
 def _poll(ptr, mask, seq, ctrl, max_spins):
     # LL words at `ptr` (this GPU's memory), polled until all carry `seq`; a wait
     # that gives up records the exchange in ERR and goes on with what it has.
-    w = tl.load(ptr, mask=mask, other=0, cache_modifier=".cv", volatile=True)
+    w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
     spins = 0
     stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
     while (stale != 0) & (spins < max_spins):
-        w = tl.load(ptr, mask=mask, other=0, cache_modifier=".cv", volatile=True)
+        w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
         stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
         spins += 1
     if spins >= max_spins:
