@@ -5,7 +5,8 @@ offset sits (p - me) * stride bytes from this rank's. Everything that crosses
 GPUs is a low-latency (LL) word: an int64 whose high half is the exchange number
 and whose low half is the payload, stored in one piece. A reader polls a word
 until its high half is the current exchange, so no fence, flag or counter crosses
-GPUs; on gfx1250 an agent- or system-scope fence writes back the whole L2.
+GPUs (the stores bypass the writer's caches, see `_TO_PEER`); on gfx1250 an
+agent- or system-scope fence writes back the whole L2.
 
 A lookup is three launches:
 
@@ -47,6 +48,10 @@ UNPACK_WORDS = 2048
 # system fence. Arbitrary.
 PLAIN_PROGRAMS = 64
 LOW_BITS = 0xFFFFFFFF
+# Stores that a peer polls for. A plain store is write-back at CU scope and can sit
+# in the writer's L2 until evicted (a 20 ms stall, or a hang when both GPUs only
+# spin); ".wt" is th:TH_STORE_BYPASS scope:SCOPE_SYS on gfx1250.
+_TO_PEER = tl.constexpr(".wt")
 _LOW = tl.constexpr(LOW_BITS)
 
 
@@ -124,7 +129,7 @@ def _engram_xchg_publish_kernel(
     v = tl.load(idx_ptr + tok * N_COLS + p * K + j, mask=(tok < n) & (j < K), other=0)
     word = (seq << 32) | (v & _LOW)
     dst = _i64_ptr(base + (p - ME) * stride + ids_off) + (ME * MAX_ROWS + tok) * K + j
-    tl.store(dst, word, mask=(tok < mine) & (j < K))
+    tl.store(dst, word, mask=(tok < mine) & (j < K), cache_modifier=_TO_PEER)
 
 
 @triton.jit
@@ -190,7 +195,7 @@ def _engram_xchg_gather_kernel(
         word = (seq << 32) | (odd << 16) | even
         dst = (row // K) * N_COLS + ME * K + row % K
         rows = _i64_ptr(base + (p - ME) * stride + rows_off)
-        tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
+        tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None], cache_modifier=_TO_PEER)
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
@@ -258,7 +263,7 @@ def _engram_xchg_gather_plain_kernel(
         tl.debug_barrier()
         cco.system_fence(0)
         tl.debug_barrier()
-        tl.store(_i64_ptr(peer + done_off) + ME * PROGS + b, seq << 32)
+        tl.store(_i64_ptr(peer + done_off) + ME * PROGS + b, seq << 32, cache_modifier=_TO_PEER)
 
 
 @triton.jit(do_not_specialize=["size"])
