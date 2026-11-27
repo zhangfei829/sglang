@@ -48,14 +48,12 @@ UNPACK_WORDS = 2048
 # system fence. Arbitrary.
 PLAIN_PROGRAMS = 64
 LOW_BITS = 0xFFFFFFFF
-# Stores that a peer polls for. A plain store is write-back at CU scope and can sit
-# in the writer's L2 until evicted (a 20 ms stall, or a hang when both GPUs only
-# spin); ".wt" is th:TH_STORE_BYPASS scope:SCOPE_SYS on gfx1250.
+# Stores that a peer polls for. A plain store is write-back at CU scope; ".wt" is
+# th:TH_STORE_BYPASS scope:SCOPE_SYS on gfx1250, so it does not wait for an eviction.
 _TO_PEER = tl.constexpr(".wt")
-# Polls of words a peer stores. Peer stores land in this GPU's L2: ".cv" (th:TH_LOAD_BYPASS
-# scope:SCOPE_SYS) reads memory behind it and saw a word seconds late that a plain read saw;
-# ".cg" is scope:SCOPE_DEV, which skips the CU caches and reads L2.
-_FROM_PEER = tl.constexpr(".cg")
+# Polls of words a peer stores: th:TH_LOAD_BYPASS scope:SCOPE_SYS, the system-scope
+# load mori's own waits use.
+_FROM_PEER = tl.constexpr(".cv")
 _LOW = tl.constexpr(LOW_BITS)
 
 
@@ -66,14 +64,16 @@ def _i64_ptr(addr):
 
 @triton.jit
 def _poll(ptr, mask, seq, ctrl, max_spins):
-    # LL words at `ptr` (this GPU's memory), polled until all carry `seq`; a wait
-    # that gives up records the exchange in ERR and goes on with what it has.
+    # LL words at `ptr` (this GPU's memory), polled until all carry `seq` or later; a
+    # wait that gives up records the exchange in ERR and goes on with what it has.
+    # Later, not equal: an owner may store the next exchange's done word for a requester
+    # with no tokens before that requester has read this one.
     w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
     spins = 0
-    stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
+    stale = tl.max((((w >> 32) < seq) & mask).to(tl.int32), axis=None)
     while (stale != 0) & (spins < max_spins):
         w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
-        stale = tl.max((((w >> 32) != seq) & mask).to(tl.int32), axis=None)
+        stale = tl.max((((w >> 32) < seq) & mask).to(tl.int32), axis=None)
         spins += 1
     if spins >= max_spins:
         tl.store(ctrl + _ERR, seq)
