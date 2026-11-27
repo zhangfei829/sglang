@@ -5,8 +5,7 @@ offset sits (p - me) * stride bytes from this rank's. Everything that crosses
 GPUs is a low-latency (LL) word: an int64 whose high half is the exchange number
 and whose low half is the payload, stored in one piece. A reader polls a word
 until its high half is the current exchange, so no fence, flag or counter crosses
-GPUs (the stores bypass the writer's caches, see `_TO_PEER`); on gfx1250 an
-agent- or system-scope fence writes back the whole L2.
+GPUs; on gfx1250 an agent- or system-scope fence writes back the whole L2.
 
 A lookup is three launches:
 
@@ -48,8 +47,8 @@ UNPACK_WORDS = 2048
 # system fence. Arbitrary.
 PLAIN_PROGRAMS = 64
 LOW_BITS = 0xFFFFFFFF
-# Stores that a peer polls for. A plain store is write-back at CU scope; ".wt" is
-# th:TH_STORE_BYPASS scope:SCOPE_SYS on gfx1250, so it does not wait for an eviction.
+# The plain path's done word follows a fence, so nothing may hold it back: ".wt" is
+# th:TH_STORE_BYPASS scope:SCOPE_SYS. Not on the LL words: measured 64 vs 18 us a lookup.
 _TO_PEER = tl.constexpr(".wt")
 # Polls of words a peer stores: th:TH_LOAD_BYPASS scope:SCOPE_SYS, the system-scope
 # load mori's own waits use.
@@ -133,7 +132,7 @@ def _engram_xchg_publish_kernel(
     v = tl.load(idx_ptr + tok * N_COLS + p * K + j, mask=(tok < n) & (j < K), other=0)
     word = (seq << 32) | (v & _LOW)
     dst = _i64_ptr(base + (p - ME) * stride + ids_off) + (ME * MAX_ROWS + tok) * K + j
-    tl.store(dst, word, mask=(tok < mine) & (j < K), cache_modifier=_TO_PEER)
+    tl.store(dst, word, mask=(tok < mine) & (j < K))
 
 
 @triton.jit
@@ -199,7 +198,7 @@ def _engram_xchg_gather_kernel(
         word = (seq << 32) | (odd << 16) | even
         dst = (row // K) * N_COLS + ME * K + row % K
         rows = _i64_ptr(base + (p - ME) * stride + rows_off)
-        tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None], cache_modifier=_TO_PEER)
+        tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
