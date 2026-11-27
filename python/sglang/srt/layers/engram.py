@@ -28,7 +28,6 @@ from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_pe
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
-    engram_gather_scatter,
     engram_rows_to_token_major,
     unpack_mxfp4_rows,
 )
@@ -1557,6 +1556,7 @@ class EngramEmbedding(nn.Module):
             and self.own_columns is not None
             and self.peer is None
             and not self._shared
+            and not self._sort_host_reads
             and self.rows > 0
             and get_parallel().attn_dp_size == 1
         )
@@ -1676,23 +1676,14 @@ class EngramEmbedding(nn.Module):
             return None
         return sizes
 
-    def _exchange_gather(
-        self, ids: torch.Tensor, dst: torch.Tensor, out: torch.Tensor
-    ) -> None:
-        if self._sort_host_reads:
-            # Rows in address order (see engram_gather); ids are peer memory.
-            ids, order = torch.sort(ids)
-            dst = dst[order]
-        engram_gather_scatter(
+    def _exchange_table(self) -> tuple:
+        return (
             *self._table_ptrs(),
-            ids,
-            dst,
-            out,
+            self.row_start,
+            self.row_start + self.rows,
             self.dim,
             FP8_BLOCK_SIZE,
-            row_lo=self.row_start,
-            row_hi=self.row_start + self.rows,
-            mxfp4=self.mxfp4,
+            self.mxfp4,
         )
 
     def _dp_sharded_lookup(
@@ -1706,7 +1697,7 @@ class EngramEmbedding(nn.Module):
                 if sum(sizes) == 0:
                     return self.new_rows(indices)
                 return self._peer_exchange.lookup(
-                    indices.to(torch.int64), sizes, self._exchange_gather
+                    indices.to(torch.int64).contiguous(), sizes, self._exchange_table()
                 )
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
         sizes = (

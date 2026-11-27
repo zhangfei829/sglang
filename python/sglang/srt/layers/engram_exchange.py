@@ -6,12 +6,12 @@ ids, lets every rank look up its columns of every token into a zero-filled globa
 buffer, and reduce-scatters it: two library collectives a layer, and 3/4 of the
 bytes are zeros.
 
-Here the ranks exchange through one MORI cco symmetric window instead. A rank
-publishes its ids in its own slot; every rank reads them there, gathers its own
-columns of those tokens, and stores the rows straight into the token owner's slot;
-the owner waits until all ranks have done so. The gather is the unchanged kernel
-(`engram_gather_scatter`) running on mapped peer memory, so the rows are the bytes
-the collective path returns.
+Here the ranks exchange through one MORI cco symmetric window instead, in three
+launches (see `kernels/ops/embeddings/engram_exchange.py`): a rank pushes each
+owner its ids of the owner's columns; every owner looks them up with the arithmetic
+of `engram_gather` and stores the rows straight into the requester's slot; the
+requester waits until all owners have done so. The rows are the bytes the
+collective path returns.
 
 Every rank must call `lookup` the same number of times with the same `sizes`.
 """
@@ -60,7 +60,6 @@ class EngramPeerExchange:
         self.n_cols, self.dim, self.cols_per_rank = n_cols, dim, n_cols // world
         self._max_spins = max_spins
         self._lookups = 0
-        self._dst: dict[int, torch.Tensor] = {}
 
         uid = broadcast(Communicator.get_unique_id() if rank == 0 else None)
         self._comm = Communicator.init(world, rank, uid, per_rank_vmm=_PER_RANK_VMM)
@@ -88,16 +87,30 @@ class EngramPeerExchange:
             ptr = self._arena.local_ptr(name) + (peer - me) * stride
             return from_gpu_ptr(ptr, shape, dtype)
 
-        self._ids = [
-            region("ids", p, (max_rows * n_cols,), id_dtype) for p in range(world)
-        ]
         self._rows = [
             region("rows", p, (max_rows * n_cols, dim), torch.bfloat16)
             for p in range(world)
         ]
         self._ctrl = region("ctrl", me, (kernels.CTRL_WORDS,), torch.int64)
-        self._ctrl_off = self._arena.offset("ctrl")
+        if me != rank:
+            raise RuntimeError(f"cco rank {me} is not tp rank {rank}")
+        # The kernels address region `name` of rank p at base + (p - me) * stride + off[name].
+        off = {name: self._arena.offset(name) for name in ("ctrl", "ids", "rows")}
+        base = self._arena.local_ptr("ctrl") - off["ctrl"]
+        assert all(self._arena.local_ptr(x) == base + o for x, o in off.items()), off
+        self._rows_off = off["rows"]
+        self._addr = dict(
+            base=base,
+            stride=stride,
+            ids_off=off["ids"],
+            ctrl_off=off["ctrl"],
+            me=me,
+            k=self.cols_per_rank,
+            n_cols=n_cols,
+            max_rows=max_rows,
+        )
         self._arena.zero()
+        self._ctrl[kernels.SEQ] = 1
         torch.cuda.synchronize()
         self._comm.barrier()
         logger.info(
@@ -108,62 +121,36 @@ class EngramPeerExchange:
             self._arena.total_bytes / 2**20,
         )
 
-    def _dst_rows(self, tokens: int) -> torch.Tensor:
-        """Row of a token owner's buffer for entry (token, own column j) of this
-        rank's gather: token * n_cols + rank * cols_per_rank + j."""
-        dst = self._dst.get(tokens)
-        if dst is None:
-            k = self.cols_per_rank
-            dst = (
-                torch.arange(tokens, device="cuda", dtype=torch.int32)[:, None]
-                * self.n_cols
-                + self.rank * k
-                + torch.arange(k, device="cuda", dtype=torch.int32)
-            ).reshape(-1)
-            self._dst[tokens] = dst
-        return dst
-
     def lookup(
         self,
         indices: torch.Tensor,
         sizes: list[int],
-        gather: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None],
+        table: tuple,
     ) -> torch.Tensor:
-        """indices [n, n_cols] ids of this rank's tokens (n <= sizes[rank]);
-        `gather(ids, dst, out)` writes this rank's row `ids[i]` to row `dst[i]` of
-        `out`. Returns [n, n_cols, dim] bf16, valid until the next lookup."""
-        kernels, world, k = self._kernels, self.world, self.cols_per_rank
-        me, n = self.rank, indices.shape[0]
-        mine = sizes[me]
+        """indices [n, n_cols] int64 ids of this rank's tokens (n <= sizes[rank]);
+        `table` is (weight_ptr, scale_ptr, row_lo, row_hi, dim, block_size, mxfp4)
+        of this rank's shard. Returns [n, n_cols, dim] bf16, valid until the next
+        lookup."""
+        kernels, addr = self._kernels, self._addr
+        n, mine = indices.shape[0], sizes[self.rank]
         assert n <= mine and max(sizes) <= self.max_rows, (n, sizes, self.max_rows)
-        if mine:
-            # Grouped by owner: [owner][token][its k columns], each block contiguous.
-            slot = self._ids[me][: mine * self.n_cols].view(world, mine, k)
-            slot[:, :n].copy_(indices.view(n, world, k).transpose(0, 1))
-            if n < mine:
-                # Padded tokens: any valid id; their rows are never read.
-                slot[:, n:].zero_()
-        handles = (self._arena.handle, self._dev.ptr, self._ctrl_off)
-        kernels.announce(*handles, word=kernels.IDS_SEQ, bump=True, world=world)
-        kernels.wait(self._ctrl, self._max_spins, word=kernels.IDS_SEQ, world=world)
-        for owner in range(world):
-            tokens = sizes[owner]
-            if tokens:
-                first = me * tokens * k
-                gather(
-                    self._ids[owner][first : first + tokens * k],
-                    self._dst_rows(tokens),
-                    self._rows[owner],
-                )
-        kernels.announce(*handles, word=kernels.DONE_SEQ, bump=False, world=world)
-        kernels.wait(self._ctrl, self._max_spins, word=kernels.DONE_SEQ, world=world)
+        assert indices.dtype == torch.int64 and indices.is_contiguous()
+        kernels.publish(idx=indices, n=n, mine=mine, world=self.world, **addr)
+        kernels.gather(
+            table=table,
+            sizes=sizes,
+            rows_off=self._rows_off,
+            max_spins=self._max_spins,
+            **addr,
+        )
+        kernels.finish(self._ctrl, self._max_spins, self.world)
         self._lookups += 1
         if (
             self._lookups % _CHECK_EVERY == 0
             and not torch.cuda.is_current_stream_capturing()
         ):
             self.check()
-        return self._rows[me][: n * self.n_cols].view(n, self.n_cols, self.dim)
+        return self._rows[self.rank][: n * self.n_cols].view(n, self.n_cols, self.dim)
 
     def check(self) -> None:
         """Raise if a wait of this rank has given up. Syncs the device."""

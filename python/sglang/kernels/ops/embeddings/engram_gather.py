@@ -182,50 +182,6 @@ def engram_gather(
     return out
 
 
-def engram_gather_scatter(
-    weight_ptr: int,
-    scale_ptr: int,
-    ids: torch.Tensor,
-    dst: torch.Tensor,
-    out: torch.Tensor,
-    dim: int,
-    block_size: int,
-    row_lo: int = 0,
-    row_hi: int = 2**62,
-    mxfp4: bool = False,
-) -> None:
-    """`engram_gather`, with row i of ``ids`` written to row ``dst[i]`` of ``out``
-    ([M, dim] bf16, M > max(dst)); rows of ``out`` no ``dst`` names are left as they
-    are. ``ids`` and ``out`` may be another device's memory mapped into this one."""
-    assert dim > 0 and dim & (dim - 1) == 0 and dim % block_size == 0, (
-        dim,
-        block_size,
-    )
-    ints = (torch.int32, torch.int64)
-    assert ids.dtype in ints and dst.dtype in ints, (ids.dtype, dst.dtype)
-    assert out.dtype == torch.bfloat16 and out.shape[1] == dim, out.shape
-    n = ids.numel()
-    assert dst.numel() == n, (dst.numel(), n)
-    if n:
-        rows = _gather_rows_per_program()
-        _engram_gather_kernel[(triton.cdiv(n, rows),)](
-            weight_ptr,
-            scale_ptr,
-            ids,
-            dst,
-            out,
-            row_lo,
-            row_hi,
-            n,
-            DIM=dim,
-            BLK=block_size,
-            ROWS=rows,
-            E8M0_ZERO=_E8M0_ZERO,
-            HAS_DST=True,
-            MXFP4=mxfp4,
-        )
-
-
 @triton.jit
 def _engram_rows_to_token_major_kernel(
     src_ptr,
