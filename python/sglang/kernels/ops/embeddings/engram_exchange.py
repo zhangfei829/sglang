@@ -90,7 +90,8 @@ def _bf16_bits(
     return vals.to(tl.uint16, bitcast=True).to(tl.int64)
 
 
-@triton.jit
+# Batch sizes vary per call; value specialization would compile a kernel per shape.
+@triton.jit(do_not_specialize=["n", "mine"])
 def _publish_kernel(
     idx_ptr,
     ctrl,
@@ -117,7 +118,7 @@ def _publish_kernel(
     tl.store(dst, word, mask=(tok < mine) & (j < K))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
 def _gather_kernel(
     w_ptr,
     s_ptr,
@@ -172,7 +173,7 @@ def _gather_kernel(
         tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["words"])
 def _unpack_kernel(
     ll_ptr, out_ptr, ctrl, words, max_spins, NPROG: tl.constexpr, BLOCK: tl.constexpr
 ):
