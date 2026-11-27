@@ -16,6 +16,9 @@ ERR = 1  # SEQ of the first exchange whose wait gave up, else 0
 IDS_SEQ = 8  # + p: last exchange whose ids rank p has published
 DONE_SEQ = 16  # + p: last exchange for which rank p has written this rank's rows
 CTRL_WORDS = 32  # 256 B: the cco arena aligns regions to 256 B
+# Triton kernels can only read module globals declared constexpr.
+_SEQ_W = tl.constexpr(SEQ)
+_ERR_W = tl.constexpr(ERR)
 
 
 @triton.jit
@@ -32,12 +35,12 @@ def _announce_kernel(
     mine = cco.Window.lsa_ptr(window, me, ctrl_off).to(
         tl.pointer_type(tl.int64), bitcast=True
     )
-    cur = tl.load(mine + SEQ)
+    cur = tl.load(mine + _SEQ_W)
     if BUMP:
         # A plain load and store, not an atomic: only this rank writes SEQ, and a
         # store repeated by every lane of the program writes the same value.
         cur = cur + 1
-        tl.store(mine + SEQ, cur)
+        tl.store(mine + _SEQ_W, cur)
     # The data stores of earlier kernels must be visible before the word is.
     cco.system_fence(0)
     for p in tl.static_range(WORLD):
@@ -56,7 +59,7 @@ def _wait_kernel(
     WORLD: tl.constexpr,
 ):
     # Poll this rank's own line until every rank has announced the current exchange.
-    cur = tl.load(ctrl_ptr + SEQ)
+    cur = tl.load(ctrl_ptr + _SEQ_W)
     spins = 0
     for p in tl.static_range(WORLD):
         seen = tl.load(ctrl_ptr + WORD + p, cache_modifier=".cv", volatile=True)
@@ -65,7 +68,7 @@ def _wait_kernel(
             spins += 1
     if spins >= max_spins:
         # Never trap in a spin wait; record it and let the host raise.
-        tl.store(ctrl_ptr + ERR, cur)
+        tl.store(ctrl_ptr + _ERR_W, cur)
     # Acquire: rows a peer stored before its word must not come from a stale cache.
     cco.system_fence(0)
 
