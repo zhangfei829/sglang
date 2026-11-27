@@ -29,6 +29,9 @@ _PER_RANK_VMM = 4 << 30
 # A wait gives up after this many polls (seconds at decode sizes), records the
 # exchange in the ERR word and lets the stream go on; `check` then raises.
 _MAX_SPINS = 1 << 30
+# Batches up to this many tokens a rank go as LL words (no fence, twice the bytes);
+# larger ones as plain rows. Decode at concurrency 64 over 4 ranks is 16-64 tokens.
+_LL_MAX_ROWS = 512
 # `check` reads the ERR word (a device sync) once in this many eager lookups.
 _CHECK_EVERY = 256
 
@@ -44,6 +47,7 @@ class EngramPeerExchange:
         n_cols: int,
         dim: int,
         max_spins: int = _MAX_SPINS,
+        ll_max_rows: int = _LL_MAX_ROWS,
     ):
         """Collective. `broadcast(obj)` returns rank 0's `obj` on every rank;
         `max_rows` bounds one rank's tokens in a lookup."""
@@ -63,10 +67,19 @@ class EngramPeerExchange:
 
         uid = broadcast(Communicator.get_unique_id() if rank == 0 else None)
         self._comm = Communicator.init(world, rank, uid, per_rank_vmm=_PER_RANK_VMM)
-        # LL words (int64): ids [src rank][max_rows][cols_per_rank]; rows two bf16 a word.
+        ll_rows = min(max_rows, ll_max_rows)
+        self.ll_max_rows = ll_rows
+        # ids: LL words [src rank][max_rows][cols_per_rank]; rows_ll: LL words, two
+        # bf16 each, for batches up to ll_rows tokens; rows: plain bf16 for larger
+        # ones; done: LL words [owner][program] of the plain path.
         self._arena = SymmArena(
             self._comm,
-            [("ids", max_rows * n_cols * 8), ("rows", max_rows * n_cols * dim * 4)],
+            [
+                ("ids", max_rows * n_cols * 8),
+                ("rows_ll", ll_rows * n_cols * dim * 4),
+                ("rows", max_rows * n_cols * dim * 2),
+                ("done", kernels.MAX_WORLD * kernels.PLAIN_PROGRAMS * 8),
+            ],
         )
         requirements = cco_raw.DevCommRequirements()
         requirements.gda_connection_type = cco_raw.GDA_CONNECTION_NONE
@@ -77,13 +90,17 @@ class EngramPeerExchange:
                 f"in tp order, got rank {self._dev.lsa_rank} of {self._dev.lsa_size}"
             )
         # The kernels address region `name` of rank p at base + (p - rank) * stride + off[name].
-        off = {name: self._arena.offset(name) for name in ("ids", "rows")}
+        off = {x: self._arena.offset(x) for x in ("ids", "rows_ll", "rows", "done")}
         base = self._arena.local_ptr("ids") - off["ids"]
         assert all(self._arena.local_ptr(x) == base + o for x, o in off.items()), off
-        self._ll_rows = from_gpu_ptr(
-            self._arena.local_ptr("rows"), (max_rows * n_cols * dim // 2,), torch.int64
-        )
-        self._out = torch.empty(max_rows * n_cols, dim, dtype=torch.bfloat16, device="cuda")
+
+        def local(name: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor:
+            return from_gpu_ptr(self._arena.local_ptr(name), shape, dtype)
+
+        self._ll_rows = local("rows_ll", (ll_rows * n_cols * dim // 2,), torch.int64)
+        self._rows = local("rows", (max_rows * n_cols, dim), torch.bfloat16)
+        self._done = local("done", (kernels.MAX_WORLD * kernels.PLAIN_PROGRAMS,), torch.int64)
+        self._out = torch.empty(ll_rows * n_cols, dim, dtype=torch.bfloat16, device="cuda")
         self._ctrl = torch.zeros(kernels.CTRL_WORDS, dtype=torch.int64, device="cuda")
         self._ctrl[kernels.SEQ] = 1
         self._addr = dict(
@@ -96,7 +113,7 @@ class EngramPeerExchange:
             n_cols=n_cols,
             max_rows=max_rows,
         )
-        self._rows_off = off["rows"]
+        self._off = off
         self._arena.zero()
         torch.cuda.synchronize()
         self._comm.barrier()
@@ -123,21 +140,40 @@ class EngramPeerExchange:
         assert n <= mine and max(sizes) <= self.max_rows, (n, sizes, self.max_rows)
         assert indices.dtype == torch.int64 and indices.is_contiguous()
         kernels.publish(idx=indices, n=n, mine=mine, world=self.world, **addr)
-        kernels.gather(
-            table=table,
-            sizes=sizes,
-            rows_off=self._rows_off,
-            max_spins=self._max_spins,
-            **addr,
-        )
-        out = self._out[: n * self.n_cols]
-        kernels.unpack(
-            ll=self._ll_rows,
-            out=out,
-            ctrl=self._ctrl,
-            words=out.numel() // 2,
-            max_spins=self._max_spins,
-        )
+        if max(sizes) <= self.ll_max_rows:
+            kernels.gather(
+                table=table,
+                sizes=sizes,
+                rows_off=self._off["rows_ll"],
+                max_spins=self._max_spins,
+                **addr,
+            )
+            out = self._out[: n * self.n_cols]
+            kernels.unpack(
+                ll=self._ll_rows,
+                out=out,
+                ctrl=self._ctrl,
+                words=out.numel() // 2,
+                max_spins=self._max_spins,
+            )
+        else:
+            kernels.gather_plain(
+                table=table,
+                sizes=sizes,
+                rows_off=self._off["rows"],
+                done_off=self._off["done"],
+                max_spins=self._max_spins,
+                **addr,
+            )
+            kernels.wait(
+                ctrl=self._ctrl,
+                done=self._done,
+                size=mine,
+                world=self.world,
+                k=self.cols_per_rank,
+                max_spins=self._max_spins,
+            )
+            out = self._rows[: n * self.n_cols]
         self._lookups += 1
         if (
             self._lookups % _CHECK_EVERY == 0

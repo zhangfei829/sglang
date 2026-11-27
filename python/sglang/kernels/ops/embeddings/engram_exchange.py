@@ -14,10 +14,16 @@ A lookup is three launches:
            table shard and push the rows, two bf16 a word, into p's `rows`;
   unpack   wait for this rank's rows and write them out as plain bf16; the last
            program starts the next exchange.
+
+LL doubles the bytes, so large batches (prefill) push plain bf16 rows into p's
+`rows` instead, each program looping over many blocks; a program then fences once
+and pushes one LL word into p's `done` [me][program], and `wait` polls those and
+fences once before the rows are read where they landed.
 """
 
 import triton
 import triton.language as tl
+from mori.ir.triton import cco
 
 from sglang.kernels.ops.embeddings.engram_gather import _E8M0_ZERO, _dequant_rows
 
@@ -37,6 +43,9 @@ _DONE = tl.constexpr(DONE)
 PUB_TOKENS = 64
 GATHER_ROWS = 16
 UNPACK_WORDS = 2048
+# Programs a requester gets from one owner on the plain path; each costs one
+# system fence. Arbitrary.
+PLAIN_PROGRAMS = 64
 LOW_BITS = 0xFFFFFFFF
 _LOW = tl.constexpr(LOW_BITS)
 
@@ -92,7 +101,7 @@ def _bf16_bits(
 
 # Batch sizes vary per call; value specialization would compile a kernel per shape.
 @triton.jit(do_not_specialize=["n", "mine"])
-def _publish_kernel(
+def _engram_xchg_publish_kernel(
     idx_ptr,
     ctrl,
     n,
@@ -118,8 +127,25 @@ def _publish_kernel(
     tl.store(dst, word, mask=(tok < mine) & (j < K))
 
 
+@triton.jit
+def _size_of(p, s0, s1, s2, s3, s4, s5, s6, s7):
+    size = tl.where(p == 0, s0, tl.where(p == 1, s1, tl.where(p == 2, s2, s3)))
+    return tl.where(
+        p < 4, size, tl.where(p == 4, s4, tl.where(p == 5, s5, tl.where(p == 6, s6, s7)))
+    )
+
+
+@triton.jit
+def _owned_ids(ids, valid, seq, ctrl, max_spins, row_lo, row_hi):
+    # Wait for a block of LL ids; ids outside this shard come out as zeros, as in
+    # the collective path.
+    idx = _poll(ids, valid, seq, ctrl, max_spins) & _LOW
+    owned = valid & (idx >= row_lo) & (idx < row_hi)
+    return tl.where(owned, idx - row_lo, 0), owned
+
+
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
-def _gather_kernel(
+def _engram_xchg_gather_kernel(
     w_ptr,
     s_ptr,
     ctrl,
@@ -151,19 +177,13 @@ def _gather_kernel(
     # Program (b, p): rows [b * ROWS, (b + 1) * ROWS) of requester p's [size_p, K].
     b = tl.program_id(0)
     p = tl.program_id(1).to(tl.int64)
-    size = tl.where(p == 0, s0, tl.where(p == 1, s1, tl.where(p == 2, s2, s3)))
-    size = tl.where(
-        p < 4, size, tl.where(p == 4, s4, tl.where(p == 5, s5, tl.where(p == 6, s6, s7)))
-    )
+    size = _size_of(p, s0, s1, s2, s3, s4, s5, s6, s7)
     row = b * ROWS + tl.arange(0, ROWS).to(tl.int64)
     valid = row < size * K
     if b * ROWS < size * K:
         seq = tl.load(ctrl + _SEQ)
         ids = _i64_ptr(base + ids_off) + p * MAX_ROWS * K + row
-        idx = _poll(ids, valid, seq, ctrl, max_spins) & _LOW
-        # Ids outside this shard come out as zeros, as in the collective path.
-        owned = valid & (idx >= row_lo) & (idx < row_hi)
-        local = tl.where(owned, idx - row_lo, 0)
+        local, owned = _owned_ids(ids, valid, seq, ctrl, max_spins, row_lo, row_hi)
         half = tl.arange(0, DIM // 2)[None, :]
         even = _bf16_bits(w_ptr, s_ptr, local, owned, 2 * half, DIM, BLK, E8M0_ZERO, MXFP4)
         odd = _bf16_bits(w_ptr, s_ptr, local, owned, 2 * half + 1, DIM, BLK, E8M0_ZERO, MXFP4)
@@ -173,8 +193,98 @@ def _gather_kernel(
         tl.store(rows + dst[:, None] * (DIM // 2) + half, word, mask=valid[:, None])
 
 
+@triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
+def _engram_xchg_gather_plain_kernel(
+    w_ptr,
+    s_ptr,
+    ctrl,
+    row_lo,
+    row_hi,
+    base,
+    stride,
+    ids_off,
+    rows_off,
+    done_off,
+    max_spins,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    ME: tl.constexpr,
+    K: tl.constexpr,
+    N_COLS: tl.constexpr,
+    MAX_ROWS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    PROGS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # Program (b, p) does blocks b, b + PROGS, ... of requester p's [size_p, K] rows.
+    b = tl.program_id(0)
+    p = tl.program_id(1).to(tl.int64)
+    nrow = _size_of(p, s0, s1, s2, s3, s4, s5, s6, s7) * K
+    blocks = tl.cdiv(nrow, ROWS)
+    if b < tl.maximum(tl.minimum(blocks, PROGS), 1):
+        seq = tl.load(ctrl + _SEQ)
+        peer = base + (p - ME) * stride
+        rows = (peer + rows_off).to(tl.pointer_type(tl.bfloat16))
+        offs = tl.arange(0, DIM)[None, :]
+        for blk in range(b, blocks, PROGS):
+            row = blk * ROWS + tl.arange(0, ROWS).to(tl.int64)
+            valid = row < nrow
+            ids = _i64_ptr(base + ids_off) + p * MAX_ROWS * K + row
+            local, owned = _owned_ids(ids, valid, seq, ctrl, max_spins, row_lo, row_hi)
+            vals = _dequant_rows(
+                w_ptr.to(tl.int64),
+                s_ptr.to(tl.int64),
+                local[:, None],
+                offs,
+                owned[:, None],
+                DIM,
+                BLK,
+                E8M0_ZERO,
+                MXFP4,
+            )
+            vals = tl.where(owned[:, None], vals, 0.0).to(tl.bfloat16)
+            dst = (row // K) * N_COLS + ME * K + row % K
+            tl.store(rows + dst[:, None] * DIM + offs, vals, mask=valid[:, None])
+        # Every lane's row stores must be visible to p before its done word is.
+        tl.debug_barrier()
+        cco.system_fence(0)
+        tl.debug_barrier()
+        tl.store(_i64_ptr(peer + done_off) + ME * PROGS + b, seq << 32)
+
+
+@triton.jit(do_not_specialize=["size"])
+def _engram_xchg_wait_kernel(
+    ctrl,
+    done_ptr,
+    size,
+    max_spins,
+    WORLD: tl.constexpr,
+    K: tl.constexpr,
+    ROWS: tl.constexpr,
+    PROGS: tl.constexpr,
+):
+    # Every owner's programs for this rank's `size` tokens have pushed their done word.
+    nprog = tl.maximum(tl.minimum(tl.cdiv(size * K, ROWS), PROGS), 1)
+    q = tl.arange(0, WORLD)[:, None]
+    b = tl.arange(0, PROGS)[None, :]
+    seq = tl.load(ctrl + _SEQ)
+    _poll(done_ptr + q * PROGS + b, (b < nprog) & (q >= 0), seq, ctrl, max_spins)
+    # Acquire: the rows peers stored must not come from a stale cache.
+    cco.system_fence(0)
+    tl.store(ctrl + _SEQ, seq + 1)
+
+
 @triton.jit(do_not_specialize=["words"])
-def _unpack_kernel(
+def _engram_xchg_unpack_kernel(
     ll_ptr, out_ptr, ctrl, words, max_spins, NPROG: tl.constexpr, BLOCK: tl.constexpr
 ):
     # LL words [words] of this rank's rows -> out, two bf16 a word.
@@ -192,7 +302,7 @@ def _unpack_kernel(
 
 def publish(*, idx, ctrl, n, mine, base, stride, ids_off, me, world, k, n_cols, max_rows):
     """Push this rank's ids ([n, n_cols] int64, padded to `mine` tokens) to their owners."""
-    _publish_kernel[(world, max(triton.cdiv(mine, PUB_TOKENS), 1))](
+    _engram_xchg_publish_kernel[(world, max(triton.cdiv(mine, PUB_TOKENS), 1))](
         idx,
         ctrl,
         n,
@@ -221,7 +331,7 @@ def gather(
     padded = list(sizes) + [0] * (MAX_WORLD - world)
     blocks = triton.cdiv(max(sizes) * k, GATHER_ROWS)
     if blocks:
-        _gather_kernel[(blocks, world)](
+        _engram_xchg_gather_kernel[(blocks, world)](
             w_ptr,
             s_ptr,
             ctrl,
@@ -245,8 +355,59 @@ def gather(
         )
 
 
+def gather_plain(
+    *, table, sizes, ctrl, base, stride, ids_off, rows_off, done_off, max_spins, me, k, n_cols, max_rows
+):
+    """`gather` for large batches: plain bf16 rows, one fence and one done word a program."""
+    w_ptr, s_ptr, row_lo, row_hi, dim, blk, mxfp4 = table
+    world = len(sizes)
+    assert world <= MAX_WORLD and row_hi <= LOW_BITS, (world, row_hi)
+    padded = list(sizes) + [0] * (MAX_WORLD - world)
+    _engram_xchg_gather_plain_kernel[(PLAIN_PROGRAMS, world)](
+        w_ptr,
+        s_ptr,
+        ctrl,
+        row_lo,
+        row_hi,
+        base,
+        stride,
+        ids_off,
+        rows_off,
+        done_off,
+        max_spins,
+        *padded,
+        ME=me,
+        K=k,
+        N_COLS=n_cols,
+        MAX_ROWS=max_rows,
+        DIM=dim,
+        BLK=blk,
+        ROWS=GATHER_ROWS,
+        PROGS=PLAIN_PROGRAMS,
+        E8M0_ZERO=_E8M0_ZERO,
+        MXFP4=mxfp4,
+        extern_libs=cco.get_extern_libs(),
+    )
+
+
+def wait(*, ctrl, done, size: int, world: int, k: int, max_spins: int):
+    """Wait for every owner's done words of this rank's `size` tokens, then start the
+    next exchange."""
+    _engram_xchg_wait_kernel[(1,)](
+        ctrl,
+        done,
+        size,
+        max_spins,
+        WORLD=world,
+        K=k,
+        ROWS=GATHER_ROWS,
+        PROGS=PLAIN_PROGRAMS,
+        extern_libs=cco.get_extern_libs(),
+    )
+
+
 def unpack(*, ll, out, ctrl, words: int, max_spins: int):
     """Wait for `words` LL words of this rank's rows, write them to `out` (bf16,
     2 * words values), then start the next exchange. Runs one program at least."""
     nprog = max(triton.cdiv(words, UNPACK_WORDS), 1)
-    _unpack_kernel[(nprog,)](ll, out, ctrl, words, max_spins, NPROG=nprog, BLOCK=UNPACK_WORDS)
+    _engram_xchg_unpack_kernel[(nprog,)](ll, out, ctrl, words, max_spins, NPROG=nprog, BLOCK=UNPACK_WORDS)
