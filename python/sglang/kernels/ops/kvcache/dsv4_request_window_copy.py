@@ -3,6 +3,8 @@
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
 
 @triton.jit
 def _row_offset(loc, col, PAGE, DATA, DATA_STRIDE, SCALE_BASE, SCALE_STRIDE):
@@ -55,6 +57,15 @@ def _copy_packed_rows(
     )
 
 
+def _token_spans(layout: KVLayout, page_size: int) -> tuple[int, int, int, int, int]:
+    """(data bytes, scale bytes, data stride, scale base, scale stride) of a token.
+    The v4_aligned record keeps its rope past data_bytes, so it moves as one span."""
+    if layout is KVLayout.V4_ALIGNED:
+        record = layout.bytes_per_token
+        return record, 0, record, 0, record
+    return (layout.data_bytes, layout.scale_bytes, *layout.row_addressing(page_size))
+
+
 def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout):
     _copy_packed_rows[(src_loc.numel(),)](
         src,
@@ -66,9 +77,7 @@ def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout):
         src_loc.stride(0),
         dst_loc.stride(0),
         page_size,
-        layout.data_bytes,
-        layout.scale_bytes,
-        *layout.row_addressing(page_size),
+        *_token_spans(layout, page_size),
         triton.next_power_of_2(layout.bytes_per_token),
         num_warps=4,
     )
@@ -133,9 +142,7 @@ def commit_packed_rows(src, dst, tags, window, *, page_size, capacity, layout):
         dst.stride(0),
         page_size,
         capacity,
-        layout.data_bytes,
-        layout.scale_bytes,
-        *layout.row_addressing(page_size),
+        *_token_spans(layout, page_size),
         triton.next_power_of_2(layout.bytes_per_token),
         num_warps=4,
     )

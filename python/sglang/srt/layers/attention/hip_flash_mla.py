@@ -208,7 +208,9 @@ def _aiter_sparse_decode_fwd_aligned(
         attn_sink,
         softmax_scale,
         q_rope=q_rope,
-        use_lru_cache_partials=True,
+        # aiter keeps cached split-K partials forever, outside the KV budget: only a
+        # captured graph needs fixed addresses, eager prefill takes transient ones.
+        use_lru_cache_partials=torch.cuda.is_current_stream_capturing(),
         **extra_kwargs,
     )
     return out.view(b, s, h, d), None
