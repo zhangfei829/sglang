@@ -2254,6 +2254,10 @@ class Envs:
     # 128 tokens of fp32 partials are 12.5 MiB, under the 16 MiB custom all-reduce
     # buffer on ROCm; not measured above that.
     SGLANG_OPT_ENGRAM_TP_LOOKUP_MAX_TOKENS = EnvInt(128)
+    # Engram lookup 'peer_exchange': tokens one rank may bring to a lookup; larger
+    # batches take the collective. 16384 is the prefill chunk; the window holds this
+    # many rows a rank.
+    SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS = EnvInt(16384)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)

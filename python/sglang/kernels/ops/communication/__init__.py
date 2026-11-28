@@ -60,6 +60,18 @@ register_kernel(
     )
 )
 
+# Engram DP-attention lookup through a symmetric window (srt/layers/engram_exchange.py).
+# Validated on HIP, where the window comes from MORI cco.
+for _fn in ("publish", "gather", "unpack"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.engram_exchange_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.communication.engram_exchange:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+
 register_kernel(
     KernelSpec(
         op="communication.beam_all_reduce_norm",

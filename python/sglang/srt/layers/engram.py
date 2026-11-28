@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from sglang.kernels.ops.communication.engram_exchange import TableShard
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
@@ -1372,6 +1373,8 @@ class EngramEmbedding(nn.Module):
         if self._cols_per_rank is not None:
             first = tp_rank * self._cols_per_rank
             self.own_columns = (first, first + self._cols_per_rank)
+        # Set in finish_load when the DP lookup goes through the peer exchange.
+        self._peer_exchange = None
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1492,6 +1495,14 @@ class EngramEmbedding(nn.Module):
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
             self.host_table.finish_load(label)
+        if self.lookup == EngramLookup.PEER_EXCHANGE:
+            if self.column_sharded_under_dp:
+                self._enable_peer_exchange()
+            else:
+                logger.warning(
+                    "Engram lookup peer_exchange: these shards do not split by whole "
+                    "hash columns in GPU-readable memory; the collective stays."
+                )
 
     def forward(
         self,
@@ -1654,11 +1665,102 @@ class EngramEmbedding(nn.Module):
         )
         return out
 
+    def _enable_peer_exchange(self) -> None:
+        """Collective: route the DP lookup through the process's peer exchange.
+        Called on every rank once the table pointers are final."""
+        from sglang.srt.layers.engram_exchange import get_peer_exchange
+
+        parallel = get_parallel()
+        self._peer_exchange = get_peer_exchange(
+            rank=parallel.tp_rank,
+            world=self.tp_size,
+            broadcast=lambda obj: parallel.tp_group.broadcast_object(obj, src=0),
+            max_rows=envs.SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS.get(),
+            n_cols=self._cols_per_rank * self.tp_size,
+            dim=self.dim,
+        )
+
+    @property
+    def column_sharded_under_dp(self) -> bool:
+        """Whether every DP rank is one TP rank holding whole hash columns that it
+        alone reads."""
+        parallel = get_parallel()
+        return (
+            self.tp_size > 1
+            and self._cols_per_rank is not None
+            and self.peer is None
+            and not self._shared
+            # The exchange gathers in id order; a host table that needs sorted
+            # reads keeps the collective.
+            and not self._sort_host_reads
+            and self.rows > 0
+            and parallel.attn_dp_size == self.tp_size
+            and parallel.attn_cp_size == 1
+        )
+
+    def takes_peer_exchange(
+        self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Whether this batch's lookup goes through the peer exchange; every rank
+        answers alike."""
+        return (
+            self._peer_exchange is not None
+            and forward_batch is not None
+            and self._exchange_sizes(indices, forward_batch) is not None
+        )
+
+    def _exchange_sizes(
+        self, indices: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[list[int]]:
+        """Per-rank token counts of a peer-exchange lookup, or None for the
+        collective. Decided from values every rank holds alike, so all ranks take
+        the same path."""
+        padding = forward_batch.dp_padding_mode
+        if padding is None or world_dp_gather_enabled():
+            return None
+        n = indices.shape[0]
+        if padding.is_max_len():
+            if get_global_dp_buffer_len() != self.tp_size * n:
+                return None
+            sizes = [n] * self.tp_size
+        elif is_dp_gatherv_active() and not torch.cuda.is_current_stream_capturing():
+            sizes = get_dp_global_num_tokens()
+            if not isinstance(sizes, (list, tuple)) or len(sizes) != self.tp_size:
+                return None
+            sizes = [int(size) for size in sizes]
+        else:
+            return None
+        if max(sizes) > self._peer_exchange.max_rows:
+            return None
+        return sizes
+
+    def _exchange_shard(self) -> TableShard:
+        weight_ptr, scale_ptr = self._table_ptrs()
+        return TableShard(
+            weight_ptr=weight_ptr,
+            scale_ptr=scale_ptr,
+            row_lo=self.row_start,
+            row_hi=self.row_start + self.rows,
+            dim=self.dim,
+            block_size=FP8_BLOCK_SIZE,
+            mxfp4=self.mxfp4,
+        )
+
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
     ) -> torch.Tensor:
         """Gather DP ranks' indices before looking up TP-sharded rows."""
         assert forward_batch is not None, "the DP engram lookup needs the batch"
+        if self._peer_exchange is not None:
+            sizes = self._exchange_sizes(indices, forward_batch)
+            if sizes is not None:
+                if sum(sizes) == 0:
+                    return self.new_rows(indices)
+                return self._peer_exchange.lookup(
+                    indices.to(torch.int64).contiguous(),
+                    sizes=sizes,
+                    shard=self._exchange_shard(),
+                )
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
         sizes = (
             self._dp_sizes(indices, forward_batch) if self.lookup in exchanges else None

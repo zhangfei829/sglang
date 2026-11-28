@@ -85,12 +85,22 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         raise ValueError(
             f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
         )
-    if config.lookup == EngramLookup.ALL_TO_ALL:
+    if config.lookup == EngramLookup.PEER_EXCHANGE and (
+        not get_platform().is_hip
+        or cfg.attn_dp_size != cfg.tp_size
+        or cfg.tp_size <= 1
+        or cfg.enable_prefill_cp
+    ):
+        raise ValueError(
+            "--engram-config: lookup 'peer_exchange' applies to DP attention on ROCm "
+            "with one DP rank per TP rank and no context parallelism."
+        )
+    if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.PEER_EXCHANGE):
         text_config = model_config_of(server_args).hf_text_config
         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
         if cols_per_rank(columns, cfg.tp_size) is None:
             raise ValueError(
-                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
+                f"--engram-config: lookup {config.lookup!r} needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
     # One mapping per TP group, which its ranks open through /proc.
