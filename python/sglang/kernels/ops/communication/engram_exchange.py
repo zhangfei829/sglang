@@ -1,4 +1,4 @@
-"""Kernels of the Engram peer exchange (`srt/layers/engram_exchange.py`).
+"""Kernels of the Engram peer exchange (`srt/layers/communication/engram_exchange.py`).
 
 Every rank owns one region of a symmetric window; rank p's copy of an offset sits
 (p - me) * stride bytes from this rank's. Everything that crosses GPUs is a
@@ -65,6 +65,22 @@ class TableShard(msgspec.Struct, frozen=True, kw_only=True):
     mxfp4: bool
 
 
+class WindowLayout(msgspec.Struct, frozen=True, kw_only=True):
+    """Where the exchange regions of the ranks sit: region offset `off` of rank p at
+    base + (p - rank) * stride + off. `ids` holds LL words [src rank][max_rows]
+    [cols_per_rank], `rows` LL words of two bf16 each."""
+
+    base: int
+    stride: int
+    ids_off: int
+    rows_off: int
+    rank: int
+    world: int
+    cols_per_rank: int
+    n_cols: int
+    max_rows: int
+
+
 @triton.jit
 def _i64_ptr(addr):
     return addr.to(tl.pointer_type(tl.int64))
@@ -117,7 +133,7 @@ def _bf16_bits(
 
 # Batch sizes vary per call; a constexpr or specialized size compiles a kernel per shape.
 @triton.jit(do_not_specialize=["n", "mine"])
-def _engram_xchg_publish_kernel(
+def _engram_exchange_publish_kernel(
     idx_ptr,
     ctrl,
     n,
@@ -127,7 +143,7 @@ def _engram_xchg_publish_kernel(
     ids_off,
     ME: tl.constexpr,
     K: tl.constexpr,
-    KP: tl.constexpr,
+    K_POW2: tl.constexpr,
     N_COLS: tl.constexpr,
     MAX_ROWS: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -135,7 +151,7 @@ def _engram_xchg_publish_kernel(
     # idx [n, N_COLS] int64; rank p's slot [me] gets [mine, K] words, padded tokens id 0.
     p = tl.program_id(0).to(tl.int64)
     tok = tl.program_id(1) * CHUNK + tl.arange(0, CHUNK)[:, None]
-    j = tl.arange(0, KP)[None, :]
+    j = tl.arange(0, K_POW2)[None, :]
     seq = tl.load(ctrl + _SEQ)
     v = tl.load(idx_ptr + tok * N_COLS + p * K + j, mask=(tok < n) & (j < K), other=0)
     word = (seq << 32) | (v & _LOW)
@@ -143,6 +159,8 @@ def _engram_xchg_publish_kernel(
     tl.store(dst, word, mask=(tok < mine) & (j < K))
 
 
+# Per-rank token counts arrive as scalars: no host-to-device copy per lookup, and a
+# CUDA graph captures them with the batch shape it was built for.
 @triton.jit
 def _size_of(p, s0, s1, s2, s3, s4, s5, s6, s7):
     size = tl.where(p == 0, s0, tl.where(p == 1, s1, tl.where(p == 2, s2, s3)))
@@ -163,7 +181,7 @@ def _owned_ids(ids, valid, seq, err_addr, max_spins, row_lo, row_hi):
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
-def _engram_xchg_gather_kernel(
+def _engram_exchange_gather_kernel(
     w_ptr,
     s_ptr,
     ctrl,
@@ -218,7 +236,7 @@ def _engram_xchg_gather_kernel(
 
 # Batch sizes vary per call; a constexpr or specialized size compiles a kernel per shape.
 @triton.jit(do_not_specialize=["words", "nprog"])
-def _engram_xchg_unpack_kernel(
+def _engram_exchange_unpack_kernel(
     ll_ptr, out_ptr, ctrl, err_addr, words, max_spins, nprog, BLOCK: tl.constexpr
 ):
     # LL words [words] of this rank's rows -> out, two bf16 a word.
@@ -234,81 +252,63 @@ def _engram_xchg_unpack_kernel(
         tl.store(ctrl + _SEQ, tl.where(seq == _LOW, 1, seq + 1))
 
 
-def publish(
-    *,
-    idx,
-    ctrl,
-    n: int,
-    mine: int,
-    base: int,
-    stride: int,
-    ids_off: int,
-    me: int,
-    world: int,
-    k: int,
-    n_cols: int,
-    max_rows: int,
-) -> None:
+def publish(*, layout: WindowLayout, ctrl, idx, n: int, mine: int) -> None:
     """Push this rank's ids (`idx` [n, n_cols] int64, padded to `mine` tokens, ids
-    below 2**32) to the ranks owning their columns, `k` columns a rank."""
-    _engram_xchg_publish_kernel[(world, max(triton.cdiv(mine, PUB_TOKENS), 1))](
+    below 2**32) to the ranks owning their columns."""
+    k = layout.cols_per_rank
+    _engram_exchange_publish_kernel[
+        (layout.world, max(triton.cdiv(mine, PUB_TOKENS), 1))
+    ](
         idx,
         ctrl,
         n,
         mine,
-        base,
-        stride,
-        ids_off,
-        ME=me,
+        layout.base,
+        layout.stride,
+        layout.ids_off,
+        ME=layout.rank,
         K=k,
-        KP=triton.next_power_of_2(k),
-        N_COLS=n_cols,
-        MAX_ROWS=max_rows,
+        K_POW2=triton.next_power_of_2(k),
+        N_COLS=layout.n_cols,
+        MAX_ROWS=layout.max_rows,
         CHUNK=PUB_TOKENS,
     )
 
 
 def gather(
     *,
-    shard: TableShard,
-    sizes: list[int],
+    layout: WindowLayout,
     ctrl,
     err_addr: int,
-    base: int,
-    stride: int,
-    ids_off: int,
-    rows_off: int,
+    shard: TableShard,
+    sizes: list[int],
     max_spins: int,
-    me: int,
-    k: int,
-    n_cols: int,
-    max_rows: int,
 ) -> None:
     """Look up every requester's ids in this rank's `shard` and push the rows into
-    the requesters' buffers. `sizes[p]` is rank p's token count; up to MAX_WORLD
+    the requesters' windows. `sizes[p]` is rank p's token count; up to MAX_WORLD
     ranks, `shard.dim` a power of two and a multiple of `shard.block_size`."""
-    world = len(sizes)
-    assert world <= MAX_WORLD and shard.row_hi <= LOW_BITS, (world, shard.row_hi)
-    padded = list(sizes) + [0] * (MAX_WORLD - world)
-    blocks = triton.cdiv(max(sizes) * k, GATHER_ROWS)
+    assert len(sizes) == layout.world <= MAX_WORLD, (sizes, layout.world)
+    assert shard.row_hi <= LOW_BITS, shard.row_hi
+    padded = list(sizes) + [0] * (MAX_WORLD - layout.world)
+    blocks = triton.cdiv(max(sizes) * layout.cols_per_rank, GATHER_ROWS)
     if blocks:
-        _engram_xchg_gather_kernel[(blocks, world)](
+        _engram_exchange_gather_kernel[(blocks, layout.world)](
             shard.weight_ptr,
             shard.scale_ptr,
             ctrl,
             err_addr,
             shard.row_lo,
             shard.row_hi,
-            base,
-            stride,
-            ids_off,
-            rows_off,
+            layout.base,
+            layout.stride,
+            layout.ids_off,
+            layout.rows_off,
             max_spins,
             *padded,
-            ME=me,
-            K=k,
-            N_COLS=n_cols,
-            MAX_ROWS=max_rows,
+            ME=layout.rank,
+            K=layout.cols_per_rank,
+            N_COLS=layout.n_cols,
+            MAX_ROWS=layout.max_rows,
             DIM=shard.dim,
             BLK=shard.block_size,
             ROWS=GATHER_ROWS,
@@ -317,10 +317,10 @@ def gather(
         )
 
 
-def unpack(*, ll, out, ctrl, err_addr: int, words: int, max_spins: int) -> None:
+def unpack(*, ctrl, err_addr: int, ll, out, words: int, max_spins: int) -> None:
     """Wait for `words` LL words of this rank's rows, write them to `out` (bf16,
     2 * words values), then start the next exchange. Runs one program at least."""
     nprog = max(triton.cdiv(words, UNPACK_WORDS), 1)
-    _engram_xchg_unpack_kernel[(nprog,)](
+    _engram_exchange_unpack_kernel[(nprog,)](
         ll, out, ctrl, err_addr, words, max_spins, nprog, BLOCK=UNPACK_WORDS
     )

@@ -60,7 +60,8 @@ register_kernel(
     )
 )
 
-# Engram DP-attention lookup through a symmetric window (srt/layers/engram_exchange.py).
+# Engram DP-attention lookup through a symmetric window
+# (srt/layers/communication/engram_exchange.py).
 # Validated on HIP, where the window comes from MORI cco.
 for _fn in ("publish", "gather", "unpack"):
     register_kernel(

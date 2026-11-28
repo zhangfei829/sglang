@@ -1375,6 +1375,7 @@ class EngramEmbedding(nn.Module):
             self.own_columns = (first, first + self._cols_per_rank)
         # Set in finish_load when the DP lookup goes through the peer exchange.
         self._peer_exchange = None
+        self._exchange_shard: Optional[TableShard] = None
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1668,7 +1669,7 @@ class EngramEmbedding(nn.Module):
     def _enable_peer_exchange(self) -> None:
         """Collective: route the DP lookup through the process's peer exchange.
         Called on every rank once the table pointers are final."""
-        from sglang.srt.layers.engram_exchange import get_peer_exchange
+        from sglang.srt.layers.communication.engram_exchange import get_peer_exchange
 
         parallel = get_parallel()
         self._peer_exchange = get_peer_exchange(
@@ -1678,6 +1679,16 @@ class EngramEmbedding(nn.Module):
             max_rows=envs.SGLANG_OPT_ENGRAM_PEER_EXCHANGE_MAX_ROWS.get(),
             n_cols=self._cols_per_rank * self.tp_size,
             dim=self.dim,
+        )
+        weight_ptr, scale_ptr = self._table_ptrs()
+        self._exchange_shard = TableShard(
+            weight_ptr=weight_ptr,
+            scale_ptr=scale_ptr,
+            row_lo=self.row_start,
+            row_hi=self.row_start + self.rows,
+            dim=self.dim,
+            block_size=FP8_BLOCK_SIZE,
+            mxfp4=self.mxfp4,
         )
 
     @property
@@ -1734,18 +1745,6 @@ class EngramEmbedding(nn.Module):
             return None
         return sizes
 
-    def _exchange_shard(self) -> TableShard:
-        weight_ptr, scale_ptr = self._table_ptrs()
-        return TableShard(
-            weight_ptr=weight_ptr,
-            scale_ptr=scale_ptr,
-            row_lo=self.row_start,
-            row_hi=self.row_start + self.rows,
-            dim=self.dim,
-            block_size=FP8_BLOCK_SIZE,
-            mxfp4=self.mxfp4,
-        )
-
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
     ) -> torch.Tensor:
@@ -1759,7 +1758,7 @@ class EngramEmbedding(nn.Module):
                 return self._peer_exchange.lookup(
                     indices.to(torch.int64).contiguous(),
                     sizes=sizes,
-                    shard=self._exchange_shard(),
+                    shard=self._exchange_shard,
                 )
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
         sizes = (

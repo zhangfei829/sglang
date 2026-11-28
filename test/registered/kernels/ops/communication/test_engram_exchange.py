@@ -1,5 +1,5 @@
-"""Engram DP-attention lookup through the peer exchange (srt/layers/engram_exchange.py), four
-ranks: every lookup, eager and replayed from a CUDA graph, is bitwise equal to a gather from
+"""Engram DP-attention lookup through the peer exchange
+(srt/layers/communication/engram_exchange.py), four ranks: every lookup, eager and replayed from a CUDA graph, is bitwise equal to a gather from
 the whole table, for equal, unequal and empty per-rank batches, fp8 and MXFP4 tables, and
 across the wrap of the exchange number."""
 
@@ -74,7 +74,10 @@ def _run(rank: int, port: int, cache_root: str) -> None:
     # One Triton cache a rank, so the compiled variants of each kernel can be counted.
     os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_root, f"rank{rank}")
     from sglang.kernels.ops.embeddings.engram_gather import engram_gather
-    from sglang.srt.layers.engram_exchange import EngramPeerExchange, TableShard
+    from sglang.srt.layers.communication.engram_exchange import (
+        EngramPeerExchange,
+        TableShard,
+    )
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -197,7 +200,7 @@ def _run(rank: int, port: int, cache_root: str) -> None:
         # One gather variant per table format (fp8 and MXFP4 above).
         cache = os.environ["TRITON_CACHE_DIR"]
         for kernel, expected in (("publish", 1), ("gather", 2), ("unpack", 1)):
-            name = f"_engram_xchg_{kernel}_kernel"
+            name = f"_engram_exchange_{kernel}_kernel"
             variants = glob.glob(os.path.join(cache, "*", f"{name}.json"))
             assert len(variants) == expected, (rank, name, len(variants))
         dist.barrier()

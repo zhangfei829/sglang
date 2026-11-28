@@ -22,7 +22,7 @@ from typing import Callable, Optional
 import torch
 
 from sglang.kernels.ops.communication import engram_exchange as kernels
-from sglang.kernels.ops.communication.engram_exchange import TableShard
+from sglang.kernels.ops.communication.engram_exchange import TableShard, WindowLayout
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,35 @@ class EngramPeerExchange:
     ):
         """Collective. `broadcast(obj)` returns rank 0's `obj` on every rank;
         `max_rows` bounds one rank's tokens in a lookup."""
+        assert n_cols % world == 0, (n_cols, world)
+        self.rank, self.world, self.max_rows = rank, world, max_rows
+        self.n_cols, self.dim = n_cols, dim
+        self._max_spins = max_spins
+        self._layout, self._ll_rows = self._open_window(broadcast)
+        self._out = torch.empty(
+            max_rows * n_cols, dim, dtype=torch.bfloat16, device="cuda"
+        )
+        self._ctrl = torch.zeros(kernels.CTRL_WORDS, dtype=torch.int64, device="cuda")
+        self._ctrl[kernels.SEQ] = 1
+        # Host memory the kernels write when a wait gives up: readable without a
+        # device sync, so every eager lookup checks it.
+        self._err = torch.zeros(1, dtype=torch.int64, pin_memory=True)
+        self._arena.zero()
+        torch.cuda.synchronize()
+        self._comm.barrier()
+        logger.info(
+            "engram peer exchange: rank %d of %d, %d rows a rank, window %.0f MiB",
+            rank,
+            world,
+            max_rows,
+            self._arena.total_bytes / 2**20,
+        )
+
+    def _open_window(
+        self, broadcast: Callable[[object], object]
+    ) -> tuple[WindowLayout, torch.Tensor]:
+        """Collective: the cco communicator and the symmetric window of the ranks.
+        Returns the window layout and this rank's `rows` region as int64 LL words."""
         try:
             import mori.cco.cco as cco_raw
             from mori.cco import Communicator
@@ -61,17 +90,13 @@ class EngramPeerExchange:
                 "dispatch_combine_v2.symm_arena"
             ) from exc
 
-        assert n_cols % world == 0, (n_cols, world)
-        self.rank, self.world, self.max_rows = rank, world, max_rows
-        self.n_cols, self.dim, self.cols_per_rank = n_cols, dim, n_cols // world
-        self._max_spins = max_spins
-
+        rank, world = self.rank, self.world
         uid = broadcast(Communicator.get_unique_id() if rank == 0 else None)
         self._comm = Communicator.init(world, rank, uid, per_rank_vmm=_PER_RANK_VMM)
-        # LL words (int64): ids [src rank][max_rows][cols_per_rank]; rows two bf16 a word.
+        rows = self.max_rows * self.n_cols
+        # LL words (int64): ids one a row, rows two bf16 a word.
         self._arena = SymmArena(
-            self._comm,
-            [("ids", max_rows * n_cols * 8), ("rows", max_rows * n_cols * dim * 4)],
+            self._comm, [("ids", rows * 8), ("rows", rows * self.dim * 4)]
         )
         requirements = cco_raw.DevCommRequirements()
         requirements.gda_connection_type = cco_raw.GDA_CONNECTION_NONE
@@ -81,42 +106,22 @@ class EngramPeerExchange:
                 f"engram peer exchange needs all {world} ranks in one load/store team "
                 f"in tp order, got rank {self._dev.lsa_rank} of {self._dev.lsa_size}"
             )
-        # The kernels address region x of rank p at base + (p - rank) * stride + off[x].
-        off = {x: self._arena.offset(x) for x in ("ids", "rows")}
-        base = self._arena.local_ptr("ids") - off["ids"]
-        assert all(self._arena.local_ptr(x) == base + o for x, o in off.items()), off
-        self._rows_off = off["rows"]
-        self._ll_rows = from_gpu_ptr(
-            self._arena.local_ptr("rows"), (max_rows * n_cols * dim // 2,), torch.int64
-        )
-        self._out = torch.empty(
-            max_rows * n_cols, dim, dtype=torch.bfloat16, device="cuda"
-        )
-        self._ctrl = torch.zeros(kernels.CTRL_WORDS, dtype=torch.int64, device="cuda")
-        self._ctrl[kernels.SEQ] = 1
-        # Host memory the kernels write when a wait gives up: readable without a
-        # device sync, so every eager lookup checks it.
-        self._err = torch.zeros(1, dtype=torch.int64, pin_memory=True)
-        self._addr = dict(
-            ctrl=self._ctrl,
+        ids_off, rows_off = self._arena.offset("ids"), self._arena.offset("rows")
+        base = self._arena.local_ptr("ids") - ids_off
+        assert self._arena.local_ptr("rows") == base + rows_off
+        layout = WindowLayout(
             base=base,
             stride=self._dev.per_rank_size,
-            ids_off=off["ids"],
-            me=rank,
-            k=self.cols_per_rank,
-            n_cols=n_cols,
-            max_rows=max_rows,
+            ids_off=ids_off,
+            rows_off=rows_off,
+            rank=rank,
+            world=world,
+            cols_per_rank=self.n_cols // world,
+            n_cols=self.n_cols,
+            max_rows=self.max_rows,
         )
-        self._arena.zero()
-        torch.cuda.synchronize()
-        self._comm.barrier()
-        logger.info(
-            "engram peer exchange: rank %d of %d, %d rows a rank, window %.0f MiB",
-            rank,
-            world,
-            max_rows,
-            self._arena.total_bytes / 2**20,
-        )
+        ll_rows = from_gpu_ptr(base + rows_off, (rows * self.dim // 2,), torch.int64)
+        return layout, ll_rows
 
     def lookup(
         self, indices: torch.Tensor, sizes: list[int], shard: TableShard
@@ -130,21 +135,23 @@ class EngramPeerExchange:
         if not torch.cuda.is_current_stream_capturing():
             self.check()
         err_addr = self._err.data_ptr()
-        kernels.publish(idx=indices, n=n, mine=mine, world=self.world, **self._addr)
+        kernels.publish(
+            layout=self._layout, ctrl=self._ctrl, idx=indices, n=n, mine=mine
+        )
         kernels.gather(
+            layout=self._layout,
+            ctrl=self._ctrl,
+            err_addr=err_addr,
             shard=shard,
             sizes=sizes,
-            err_addr=err_addr,
-            rows_off=self._rows_off,
             max_spins=self._max_spins,
-            **self._addr,
         )
         out = self._out[: n * self.n_cols]
         kernels.unpack(
-            ll=self._ll_rows,
-            out=out,
             ctrl=self._ctrl,
             err_addr=err_addr,
+            ll=self._ll_rows,
+            out=out,
             words=out.numel() // 2,
             max_spins=self._max_spins,
         )
@@ -164,13 +171,27 @@ class EngramPeerExchange:
 _exchange: Optional[EngramPeerExchange] = None
 
 
-def get_peer_exchange(**kwargs) -> EngramPeerExchange:
+def get_peer_exchange(
+    *,
+    rank: int,
+    world: int,
+    broadcast: Callable[[object], object],
+    max_rows: int,
+    n_cols: int,
+    dim: int,
+) -> EngramPeerExchange:
     """The process's exchange, created on the first call (collective); every Engram
     layer of the model shares it."""
     global _exchange
     if _exchange is None:
-        _exchange = EngramPeerExchange(**kwargs)
-    shape = tuple(kwargs[x] for x in ("rank", "world", "max_rows", "n_cols", "dim"))
+        _exchange = EngramPeerExchange(
+            rank=rank,
+            world=world,
+            broadcast=broadcast,
+            max_rows=max_rows,
+            n_cols=n_cols,
+            dim=dim,
+        )
     have = (_exchange.rank, _exchange.world, _exchange.max_rows, _exchange.n_cols)
-    assert have + (_exchange.dim,) == shape, (have, shape)
+    assert have + (_exchange.dim,) == (rank, world, max_rows, n_cols, dim), have
     return _exchange
