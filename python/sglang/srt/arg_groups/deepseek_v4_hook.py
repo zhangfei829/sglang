@@ -28,7 +28,7 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_npu
+from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -126,6 +126,22 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
 
+def _validate_gfx1250_aiter_sparse(model_type: str | None) -> None:
+    """aiter_sparse on gfx1250 stores KV in the 640 B v4_aligned record, which only
+    the V4.1 window and compressed-KV writers produce; V4 Pro's C4 / C128
+    compressor stores have no aligned variant."""
+    if not (
+        get_platform().is_hip
+        and is_gfx1250_supported()
+        and envs.SGLANG_HACK_FLASHMLA_BACKEND.get() == "aiter_sparse"
+    ):
+        return
+    assert model_type == "deepseek_v41", (
+        "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse on gfx1250 needs DeepSeek-V4.1 "
+        f"(the v4_aligned KV layout), got model_type={model_type!r}"
+    )
+
+
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
@@ -135,9 +151,9 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         maybe_enable_gfx1250_v4_unified_kv,
     )
 
-    maybe_enable_gfx1250_v4_unified_kv(
-        getattr(model_config_of(server_args).hf_config, "model_type", None)
-    )
+    model_type = getattr(model_config_of(server_args).hf_config, "model_type", None)
+    maybe_enable_gfx1250_v4_unified_kv(model_type)
+    _validate_gfx1250_aiter_sparse(model_type)
 
     # FlashMLA sparse prefill (SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, default on)
     # currently returns incorrect output for DeepSeek-V4-Flash on ROCm/HIP
