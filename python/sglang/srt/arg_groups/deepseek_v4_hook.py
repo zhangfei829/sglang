@@ -85,15 +85,18 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         raise ValueError(
             f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
         )
+    # The window is a node-local load/store team; the kernels take up to 8 ranks.
     if config.lookup == EngramLookup.PEER_EXCHANGE and (
         not get_platform().is_hip
         or cfg.attn_dp_size != cfg.tp_size
-        or cfg.tp_size <= 1
+        or not 1 < cfg.tp_size <= 8
+        or cfg.nnodes > 1
         or cfg.enable_prefill_cp
     ):
         raise ValueError(
             "--engram-config: lookup 'peer_exchange' applies to DP attention on ROCm "
-            "with one DP rank per TP rank and no context parallelism."
+            "within one node (2 to 8 GPUs), with one DP rank per TP rank and no "
+            "context parallelism."
         )
     if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.PEER_EXCHANGE):
         text_config = model_config_of(server_args).hf_text_config

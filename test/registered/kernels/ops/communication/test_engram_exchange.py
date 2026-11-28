@@ -1,6 +1,7 @@
 """Engram DP-attention lookup through the peer exchange (srt/layers/engram_exchange.py), four
 ranks: every lookup, eager and replayed from a CUDA graph, is bitwise equal to a gather from
-the whole table, for equal, unequal and empty per-rank batches."""
+the whole table, for equal, unequal and empty per-rank batches, fp8 and MXFP4 tables, and
+across the wrap of the exchange number."""
 
 import glob
 import multiprocessing
@@ -36,6 +37,9 @@ SIZES = [
     [96, 96, 96, 96],
 ]
 GRAPH_TOKENS = 96
+# Lookups across the wrap of the exchange number (2**32 - 3 .. 1). Each reads only words
+# the cases above rewrote after exchange 1, so none can pass for the current one early.
+WRAP_SIZES = [[3, 0, 16, 96], [96, 96, 96, 96], [1, 1, 1, 1], [16, 0, 5, 96]]
 
 
 def _mori_cco_available() -> bool:
@@ -130,6 +134,47 @@ def _run(rank: int, port: int, cache_root: str) -> None:
             exchange.check()
             assert _same_bits(got, reference(ids)), (rank, sizes)
 
+        # The same exchange over an MXFP4 table (E2M1 pairs, e8m0 scales).
+        packed = torch.randint(0, 256, (rows, DIM // 2), generator=generator)
+        packed = packed.to(torch.uint8).to(device)
+        shard4 = TableShard(
+            weight_ptr=packed.data_ptr() + row_lo * (DIM // 2),
+            scale_ptr=scale.data_ptr() + row_lo * (DIM // BLOCK),
+            row_lo=row_lo,
+            row_hi=row_hi,
+            dim=DIM,
+            block_size=BLOCK,
+            mxfp4=True,
+        )
+        for seed, sizes in enumerate(SIZES[:3], start=20):
+            ids = _ids(seed, rank, sizes[rank], device)
+            got = exchange.lookup(ids, sizes=sizes, shard=shard4)
+            torch.cuda.synchronize()
+            exchange.check()
+            want = torch.empty(ids.numel(), DIM, dtype=torch.bfloat16, device=device)
+            engram_gather(
+                packed.data_ptr(),
+                scale.data_ptr(),
+                ids.reshape(-1),
+                want,
+                DIM,
+                BLOCK,
+                mxfp4=True,
+            )
+            assert _same_bits(got, want.view(ids.shape[0], N_COLS, DIM)), (rank, sizes)
+
+        # Exchange numbers are 32 bits in the LL words and skip 0, the zeroed window.
+        exchange._ctrl[0] = 2**32 - 3
+        torch.cuda.synchronize()
+        dist.barrier()
+        for seed, sizes in enumerate(WRAP_SIZES, start=50):
+            ids = _ids(seed, rank, sizes[rank], device)
+            got = exchange.lookup(ids, sizes=sizes, shard=shard)
+            torch.cuda.synchronize()
+            exchange.check()
+            assert _same_bits(got, reference(ids)), (rank, "wrap", sizes)
+        assert int(exchange._ctrl[0]) == 2, int(exchange._ctrl[0])
+
         sizes = [GRAPH_TOKENS] * WORLD_SIZE
         ids = _ids(len(SIZES), rank, GRAPH_TOKENS, device)
         sink = torch.empty(
@@ -149,11 +194,12 @@ def _run(rank: int, port: int, cache_root: str) -> None:
 
         # Batch sizes are runtime arguments: a size-dependent constexpr would build a
         # kernel per size, stalling the rank on every new prefill size in a server.
+        # One gather variant per table format (fp8 and MXFP4 above).
         cache = os.environ["TRITON_CACHE_DIR"]
-        for kernel in ("publish", "gather", "unpack"):
+        for kernel, expected in (("publish", 1), ("gather", 2), ("unpack", 1)):
             name = f"_engram_xchg_{kernel}_kernel"
             variants = glob.glob(os.path.join(cache, "*", f"{name}.json"))
-            assert len(variants) == 1, (rank, name, len(variants))
+            assert len(variants) == expected, (rank, name, len(variants))
         dist.barrier()
     finally:
         dist.destroy_process_group()

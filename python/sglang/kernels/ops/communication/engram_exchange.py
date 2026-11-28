@@ -4,8 +4,13 @@ Every rank owns one region of a symmetric window; rank p's copy of an offset sit
 (p - me) * stride bytes from this rank's. Everything that crosses GPUs is a
 low-latency (LL) word: an int64 whose high half is the exchange number and whose
 low half is the payload, stored in one piece. A reader polls a word until its high
-half is the current exchange or later, so no fence, flag or counter crosses GPUs;
-on gfx1250 an agent- or system-scope fence writes back the whole L2.
+half is the current exchange, so no fence, flag or counter crosses GPUs; on gfx1250
+an agent- or system-scope fence writes back the whole L2. A word a reader polls is
+stored once in that exchange by its single writer and not again before it is read.
+
+Exchange numbers cycle through 1 .. 2**32 - 1 (0 is the zeroed window). A word left
+unwritten for a whole cycle and read again at the very number of its last write
+would pass as current: one chance in 2**32, after 2**32 - 1 exchanges.
 
 A lookup is three launches:
 
@@ -26,7 +31,7 @@ import triton.language as tl
 from sglang.kernels.ops.embeddings.engram_gather import _E8M0_ZERO, _dequant_rows
 
 # int64 words of the local control tensor
-SEQ = 0  # the exchange in flight; starts at 1
+SEQ = 0  # the exchange in flight, 1 .. 2**32 - 1
 DONE = 1  # unpack programs done with the current exchange
 CTRL_WORDS = 2
 MAX_WORLD = 8
@@ -67,15 +72,15 @@ def _i64_ptr(addr):
 
 @triton.jit
 def _poll(ptr, mask, seq, err_addr, max_spins):
-    # LL words at `ptr` (this GPU's memory), polled until all carry `seq` or later. A
-    # wait that gives up records the exchange in the host word at `err_addr` and goes
-    # on with what it has: a trap would leave the GPU to a reset.
+    # LL words at `ptr` (this GPU's memory), polled until all carry `seq`. A wait that
+    # gives up records the exchange in the host word at `err_addr` and goes on with
+    # what it has: a trap would leave the GPU to a reset.
     w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
     spins = 0
-    stale = tl.max((((w >> 32) < seq) & mask).to(tl.int32), axis=None)
+    stale = tl.max(((((w >> 32) & _LOW) != seq) & mask).to(tl.int32), axis=None)
     while (stale != 0) & (spins < max_spins):
         w = tl.load(ptr, mask=mask, other=0, cache_modifier=_FROM_PEER, volatile=True)
-        stale = tl.max((((w >> 32) < seq) & mask).to(tl.int32), axis=None)
+        stale = tl.max(((((w >> 32) & _LOW) != seq) & mask).to(tl.int32), axis=None)
         spins += 1
     if spins >= max_spins:
         tl.store(_i64_ptr(err_addr), seq, cache_modifier=".wt")
@@ -226,7 +231,7 @@ def _engram_xchg_unpack_kernel(
     # The last program starts the next exchange; every program has read SEQ by now.
     if tl.atomic_add(ctrl + _DONE, 1, sem="relaxed", scope="gpu") == nprog - 1:
         tl.store(ctrl + _DONE, 0)
-        tl.store(ctrl + _SEQ, seq + 1)
+        tl.store(ctrl + _SEQ, tl.where(seq == _LOW, 1, seq + 1))
 
 
 def publish(
